@@ -7,7 +7,7 @@ import {
 	resolveCandidates,
 	type CandidateModel,
 } from "../routing/candidate-resolver.ts";
-import { isAutoModel } from "./auto-model.ts";
+import { isAutoModel, isVirtualModel } from "./auto-model.ts";
 
 export function resolvePiCandidates(
 	ctx: ExtensionContext,
@@ -15,7 +15,7 @@ export function resolvePiCandidates(
 ): CandidateResolution {
 	const scoped = ctx.scopedModels.map(({ model }) => model);
 	const models = (scoped.length > 0 ? scoped : ctx.modelRegistry.getAvailable())
-		.filter((model) => !isAutoModel(model));
+		.filter((model) => !isAutoModel(model) && !isVirtualModel(model));
 	const candidates: CandidateModel[] = models.map((model) => ({
 		model,
 		authenticated: ctx.modelRegistry.hasConfiguredAuth(model),

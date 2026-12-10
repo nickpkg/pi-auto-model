@@ -62,6 +62,12 @@ class FakePi {
 		this.commands.set(name, options);
 	}
 
+	readonly virtualModels = new Map<string, { provider: string; id: string; thinkingLevels?: string[]; route: (request: any, ctx: any) => any }>();
+
+	registerVirtualModel(definition: { provider: string; id: string; thinkingLevels?: string[]; route: (request: any, ctx: any) => any }): void {
+		this.virtualModels.set(`${definition.provider}/${definition.id}`, definition);
+	}
+
 	registerProvider(_name: string, config: { models?: Array<{ id: string; name: string }>; streamSimple?: (...args: unknown[]) => AssistantMessageEventStream }): void {
 		this.providerConfigs.set(_name, config);
 		for (const entry of config.models ?? []) {
@@ -144,6 +150,10 @@ async function setup(config: object = {}, initialTargetId = "pi-auto-model/auto"
 	ctx: FakeContext;
 	root: string;
 	restore: () => void;
+	/** Result of the latest unconsumed route() call, like the request Pi is about to send. */
+	next?: Routed;
+	prompt: string;
+	turns: number;
 }> {	const root = await mkdtemp(join(tmpdir(), "pi-auto-model-integration-"));
 	const agentDir = join(root, ".pi", "agent");
 	await writeFile(join(agentDir, "auto-model.json"), JSON.stringify(config), "utf8").catch(async () => {
@@ -151,7 +161,7 @@ async function setup(config: object = {}, initialTargetId = "pi-auto-model/auto"
 		await writeFile(join(agentDir, "auto-model.json"), JSON.stringify(config), "utf8");
 	});
 	const candidates = [
-		model("pi-auto-model", "auto", 0),
+		{ ...model("pi-auto-model", "auto", 0), api: "pi-virtual" } as Model<any>,
 		model("openai", "gpt-5", 1),
 		model("anthropic", "claude-sonnet", 3),
 	];
@@ -166,6 +176,8 @@ async function setup(config: object = {}, initialTargetId = "pi-auto-model/auto"
 		pi,
 		ctx,
 		root,
+		prompt: "hello",
+		turns: 0,
 		restore: () => {
 			if (previousUserProfile === undefined) delete process.env.USERPROFILE;
 			else process.env.USERPROFILE = previousUserProfile;
@@ -330,12 +342,7 @@ test("runs the request lifecycle and exports correlated quota events", async () 
 	});
 	try {
 		await fixture.pi.emit("session_start", { type: "session_start", reason: "startup" }, fixture.ctx);
-		await fixture.pi.emit("before_agent_start", {
-			type: "before_agent_start",
-			prompt: "Explain this function",
-			systemPrompt: "",
-			systemPromptOptions: {},
-		}, fixture.ctx);
+		await userRoute(fixture, "Explain this function");
 		assert.ok(fixture.ctx.notifications.some((m) => m.includes("Pi Auto Model →")));
 		for (const provider of ["openai", "anthropic"]) fixture.ctx.providers.set(provider, {
 			streamSimple: (model, _context, options: any) => {
@@ -416,10 +423,8 @@ test("accepts a request whose Pi context estimate fits despite large serialized 
 	f.ctx.providers.set("openai", { streamSimple: () => { calls++; return streamFromEvents([doneEvent("ok")]); } });
 	try {
 		await begin(f);
-		const context = { messages: [{ role: "user", content: "x".repeat(600_000) }] } as never;
-		const events = await collectEvents(f.pi.providerConfigs.get("pi-auto-model")!.streamSimple!(
-			f.ctx.model, context, { sessionId: "integration-session" },
-		));
+		await continuationRoute(f, [{ role: "user", content: "x".repeat(600_000) }]);
+		const events = await dispatch(f);
 		assert.equal(events.at(-1)?.type, "done");
 		assert.equal(calls, 1);
 	} finally { f.restore(); }
@@ -432,10 +437,8 @@ test("rejects context growth that exceeds target capacity at dispatch", async ()
 	f.ctx.providers.set("openai", { streamSimple: () => { calls++; return streamFromEvents([doneEvent("wrong")]); } });
 	try {
 		await begin(f);
-		const events = await collectEvents(f.pi.providerConfigs.get("pi-auto-model")!.streamSimple!(
-			f.ctx.model, { messages: [{ role: "user", content: "x".repeat(720_000) }] },
-			{ sessionId: "integration-session" },
-		));
+		await continuationRoute(f, [{ role: "user", content: "x".repeat(720_000) }]);
+		const events = await dispatch(f);
 		assert.equal(events.at(-1)?.type, "error");
 		assert.equal(calls, 0);
 	} finally { f.restore(); }
@@ -449,16 +452,13 @@ test("routes an extension-triggered turn without before_agent_start", async () =
 	});
 	try {
 		await f.pi.emit("session_start", { type: "session_start", reason: "startup" }, f.ctx);
-		await f.pi.emit("agent_start", { type: "agent_start" }, f.ctx);
 		assert.equal(routeNotices(f).length, 0);
-		await f.pi.emit("context", { type: "context", messages: [
-			{ role: "user", content: [{ type: "text", text: "Explain this" }] },
-		] }, f.ctx);
+		await continuationRoute(f, [{ role: "user", content: [{ type: "text", text: "Explain this" }] }]);
 		assert.equal((await dispatch(f)).at(-1)?.type, "done");
 		assert.equal(calls, 1);
 		assert.equal(routeNotices(f).length, 1);
-		// Later context events in the same run reuse the plan.
-		await f.pi.emit("context", { type: "context", messages: [] }, f.ctx);
+		// Later requests in the same run reuse the plan.
+		assert.equal((await dispatch(f)).at(-1)?.type, "done");
 		assert.equal(routeNotices(f).length, 1);
 	} finally { f.restore(); }
 });
@@ -475,12 +475,11 @@ test("routes an extension-triggered turn on its triggering message, not an earli
 		assert.ok(expectedRoute);
 		assert.notEqual(routeNotices(stale).at(-1), expectedRoute);
 		await f.pi.emit("session_start", { type: "session_start", reason: "startup" }, f.ctx);
-		await f.pi.emit("agent_start", { type: "agent_start" }, f.ctx);
-		await f.pi.emit("context", { type: "context", messages: [
+		await continuationRoute(f, [
 			{ role: "user", content: [{ type: "text", text: "hi" }] },
 			{ role: "assistant", content: [{ type: "text", text: "Hello" }] },
-			{ role: "custom", customType: "subagent-result", content: trigger },
-		] }, f.ctx);
+			{ role: "user", content: [{ type: "text", text: trigger }] },
+		]);
 		assert.equal(routeNotices(f).at(-1), expectedRoute);
 	} finally { f.restore(); expected.restore(); stale.restore(); }
 });
@@ -507,17 +506,15 @@ test("routes a Pi 1.4 custom before_agent_start turn as an extension trigger on 
 		assert.equal(routeNotices(f).length, 1);
 		// Extension messages never honor inline prefixes.
 		assert.doesNotMatch(route, /anthropic\/claude-sonnet/);
+		await continuationRoute(f, [{ role: "user", content: [{ type: "text", text: trigger }] }]);
 		assert.equal((await dispatch(f)).at(-1)?.type, "done");
 		assert.equal(calls, 1);
-		// The agent_start/context fallback must not route the same run again.
-		await f.pi.emit("agent_start", { type: "agent_start" }, f.ctx);
-		await f.pi.emit("context", { type: "context", messages: [{ role: "custom", content: trigger }] }, f.ctx);
+		// Requests of the same run must not route (and announce) the task again.
+		await continuationRoute(f, [{ role: "user", content: [{ type: "text", text: trigger }] }]);
 		assert.equal(routeNotices(f).length, 1);
 		// A custom turn does not consume the first user prompt's prefix allowance.
 		await f.pi.emit("agent_settled", { type: "agent_settled" }, f.ctx);
-		await f.pi.emit("before_agent_start", {
-			type: "before_agent_start", messageType: "user", prompt: "@model:anthropic/claude-sonnet Explain this", systemPrompt: "", systemPromptOptions: {},
-		}, f.ctx);
+		await userRoute(f, "@model:anthropic/claude-sonnet Explain this");
 		assert.match(routeNotices(f).at(-1) ?? "", /→ anthropic\/claude-sonnet/);
 	} finally { f.restore(); expected.restore(); }
 });
@@ -528,8 +525,7 @@ test("routes the same custom message text as the equivalent extension-triggered 
 	const viaEvent = await setup();
 	try {
 		await viaContext.pi.emit("session_start", { type: "session_start", reason: "startup" }, viaContext.ctx);
-		await viaContext.pi.emit("agent_start", { type: "agent_start" }, viaContext.ctx);
-		await viaContext.pi.emit("context", { type: "context", messages: [{ role: "custom", content: [{ type: "text", text: trigger }] }] }, viaContext.ctx);
+		await continuationRoute(viaContext, [{ role: "user", content: [{ type: "text", text: trigger }] }]);
 		await viaEvent.pi.emit("session_start", { type: "session_start", reason: "startup" }, viaEvent.ctx);
 		await viaEvent.pi.emit("before_agent_start", {
 			type: "before_agent_start", messageType: "custom", systemPrompt: "", systemPromptOptions: {},
@@ -550,23 +546,21 @@ test("routes a Pi 1.4 user before_agent_start turn with messageType", async () =
 		}, f.ctx);
 		assert.equal(routeNotices(f).length, 1);
 		assert.match(routeNotices(f).at(-1) ?? "", /→ anthropic\/claude-sonnet/);
-		assert.equal((await dispatch(f)).at(-1)?.type, "done");
+		f.prompt = "Explain this";
+		assert.equal((await dispatch(f, { reason: "user" })).at(-1)?.type, "done");
 	} finally { f.restore(); }
 });
 
 test("routes a normal run only once and routes again after it settles", async () => {
 	const f = await setup();
-	const context = { type: "context", messages: [{ role: "user", content: "Explain this" }] };
+	const messages = [{ role: "user", content: "Explain this" }];
 	try {
 		await begin(f, "Explain this");
-		await f.pi.emit("agent_start", { type: "agent_start" }, f.ctx);
-		await f.pi.emit("context", context, f.ctx);
-		await f.pi.emit("agent_start", { type: "agent_start" }, f.ctx);
-		await f.pi.emit("context", context, f.ctx);
+		await continuationRoute(f, messages);
+		await continuationRoute(f, messages);
 		assert.equal(routeNotices(f).length, 1);
 		await f.pi.emit("agent_settled", { type: "agent_settled" }, f.ctx);
-		await f.pi.emit("agent_start", { type: "agent_start" }, f.ctx);
-		await f.pi.emit("context", context, f.ctx);
+		await continuationRoute(f, messages);
 		assert.equal(routeNotices(f).length, 2);
 	} finally { f.restore(); }
 });
@@ -579,8 +573,7 @@ test("does not override a blocked run on agent_start", async () => {
 	});
 	try {
 		await begin(f, "Explain this");
-		await f.pi.emit("agent_start", { type: "agent_start" }, f.ctx);
-		await f.pi.emit("context", { type: "context", messages: [{ role: "user", content: "Explain this" }] }, f.ctx);
+		await continuationRoute(f, [{ role: "user", content: "Explain this" }]);
 		assert.equal((await dispatch(f)).at(-1)?.type, "error");
 		assert.equal(calls, 0);
 		assert.equal(f.ctx.notifications.filter((m) => m.includes("budget exceeded")).length, 1);
@@ -603,21 +596,10 @@ test("blocks a task before changing the current model when budget is exceeded", 
 	});
 	try {
 		await fixture.pi.emit("session_start", { type: "session_start", reason: "startup" }, fixture.ctx);
-		await fixture.pi.emit("before_agent_start", {
-			type: "before_agent_start",
-			prompt: "Explain this function",
-			systemPrompt: "",
-			systemPromptOptions: {},
-		}, fixture.ctx);
+		await userRoute(fixture, "Explain this function");
 		assert.equal(fixture.ctx.model.provider, "pi-auto-model");
 		assert.ok(fixture.ctx.notifications.some((message) => message.includes("budget exceeded")));
-		const virtual = fixture.pi.providerConfigs.get("pi-auto-model");
-		assert.ok(virtual?.streamSimple);
-		const events = await collectEvents(virtual.streamSimple!(
-			fixture.ctx.model,
-			{ messages: [] },
-			{ sessionId: "integration-session" },
-		));
+		const events = await dispatch(fixture);
 		assert.ok(events.some((event) => event.type === "error"));
 		assert.equal(providerCalls, 0);
 	} finally {
@@ -629,12 +611,7 @@ test("fails over on the next task for 429 without treating 400 as provider healt
 	const fixture = await setup();
 	try {
 		await fixture.pi.emit("session_start", { type: "session_start", reason: "startup" }, fixture.ctx);
-		await fixture.pi.emit("before_agent_start", {
-			type: "before_agent_start",
-			prompt: "Explain this function",
-			systemPrompt: "",
-			systemPromptOptions: {},
-		}, fixture.ctx);
+		await userRoute(fixture, "Explain this function");
 		const firstRoute = fixture.ctx.notifications.find((m) => m.includes("Pi Auto Model →"));
 		const firstTarget = firstRoute?.match(/Pi Auto Model → (\S+)/)?.[1]?.split("/", 1)[0];
 		assert.ok(firstTarget);
@@ -650,12 +627,7 @@ test("fails over on the next task for 429 without treating 400 as provider healt
 			headers: { "retry-after": "60" },
 		}, fixture.ctx);
 		await fixture.pi.emit("agent_settled", { type: "agent_settled" }, fixture.ctx);
-		await fixture.pi.emit("before_agent_start", {
-			type: "before_agent_start",
-			prompt: "Try the same explanation again",
-			systemPrompt: "",
-			systemPromptOptions: {},
-		}, fixture.ctx);
+		await userRoute(fixture, "Try the same explanation again");
 		const secondRoute = [...fixture.ctx.notifications].reverse().find((m) => m.includes("Pi Auto Model →"));
 		const secondTarget = secondRoute?.match(/Pi Auto Model → (\S+)/)?.[1]?.split("/", 1)[0];
 		assert.ok(secondTarget);
@@ -681,13 +653,9 @@ test("only honors inline prefixes on the first user prompt", async () => {
 	const fixture = await setup();
 	try {
 		await fixture.pi.emit("session_start", { type: "session_start", reason: "startup" }, fixture.ctx);
-		await fixture.pi.emit("before_agent_start", {
-			type: "before_agent_start", prompt: "Explain this", systemPrompt: "", systemPromptOptions: {},
-		}, fixture.ctx);
+		await userRoute(fixture, "Explain this");
 		await fixture.pi.emit("agent_settled", { type: "agent_settled" }, fixture.ctx);
-		await fixture.pi.emit("before_agent_start", {
-			type: "before_agent_start", prompt: "@ultra Explain this again", systemPrompt: "", systemPromptOptions: {},
-		}, fixture.ctx);
+		await userRoute(fixture, "@ultra Explain this again");
 		const latest = [...fixture.ctx.notifications].reverse().find((message) => message.includes("Pi Auto Model →")) ?? "";
 		assert.doesNotMatch(latest, /prefix @ultra/);
 	} finally {
@@ -699,9 +667,7 @@ test("shadow mode records the automatic choice but keeps the current real target
 	const fixture = await setup({ shadow: { enabled: true }, policy: "price" }, "anthropic/claude-sonnet");
 	try {
 		await fixture.pi.emit("session_start", { type: "session_start", reason: "startup" }, fixture.ctx);
-		await fixture.pi.emit("before_agent_start", {
-			type: "before_agent_start", prompt: "Explain this", systemPrompt: "", systemPromptOptions: {},
-		}, fixture.ctx);
+		await userRoute(fixture, "Explain this");
 		const latest = [...fixture.ctx.notifications].reverse().find((message) => message.includes("Pi Auto Model →")) ?? "";
 		assert.match(latest, /anthropic\/claude-sonnet/);
 		assert.match(latest, /would select openai\/gpt-5/);
@@ -771,26 +737,15 @@ test("uses other models only when an empty pool explicitly allows fallback", asy
 			]),
 		});
 	}
-	const virtual = fixture.pi.providerConfigs.get("pi-auto-model");
-	assert.ok(virtual?.streamSimple, "virtual auto provider must be registered");
 	try {
 		await fixture.pi.emit("session_start", { type: "session_start", reason: "startup" }, fixture.ctx);
-		await fixture.pi.emit("before_agent_start", {
-			type: "before_agent_start",
-			prompt: "Explain this function",
-			systemPrompt: "",
-			systemPromptOptions: {},
-		}, fixture.ctx);
+		await userRoute(fixture, "Explain this function");
 
 		assert.ok(fixture.ctx.notifications.some((message) => message.includes("Pi Auto Model →")));
 
 		// The request still runs end-to-end through a real provider.
-		const events = await collectEvents(
-			virtual.streamSimple!(fixture.ctx.model, { messages: [] }, {}),
-		);
-		const toolLoopEvents = await collectEvents(
-			virtual.streamSimple!(fixture.ctx.model, { messages: [] }, {}),
-		);
+		const events = await dispatch(fixture);
+		const toolLoopEvents = await dispatch(fixture);
 		assert.ok(events.some((event) => event.type === "done"));
 		assert.ok(toolLoopEvents.some((event) => event.type === "done"));
 		assert.ok(events.every((event) => event.type !== "error"));
@@ -814,22 +769,14 @@ test("escalates the next model call after repeated tool errors", async () => {
 			},
 		});
 	}
-	const virtual = fixture.pi.providerConfigs.get("pi-auto-model");
-	assert.ok(virtual?.streamSimple);
 	try {
 		await fixture.pi.emit("session_start", { type: "session_start", reason: "startup" }, fixture.ctx);
-		await fixture.pi.emit("before_agent_start", {
-			type: "before_agent_start", prompt: "Summarize this paragraph", systemPrompt: "", systemPromptOptions: {},
-		}, fixture.ctx);
+		await userRoute(fixture, "Summarize this paragraph");
 		const failure = { type: "tool_execution_end", toolName: "edit", isError: true,
 			result: { content: [{ type: "text", text: "Could not find the exact old text" }] } };
 		await fixture.pi.emit("tool_execution_end", failure, fixture.ctx);
 		await fixture.pi.emit("tool_execution_end", failure, fixture.ctx);
-		await collectEvents(virtual.streamSimple!(
-			fixture.ctx.model,
-			{ messages: [] },
-			{ sessionId: "integration-session" },
-		));
+		await dispatch(fixture);
 		assert.deepEqual(calls, ["openai"]);
 	} finally {
 		fixture.restore();
@@ -849,40 +796,103 @@ test("temporarily bypasses routing after repeated internal failures", async () =
 	fixture.ctx.providers.set("openai", {
 		streamSimple: () => streamFromEvents([startEvent(), textDeltaEvent("recovered"), doneEvent("recovered")]),
 	});
-	const virtual = fixture.pi.providerConfigs.get("pi-auto-model");
-	assert.ok(virtual?.streamSimple);
 	try {
 		await fixture.pi.emit("session_start", { type: "session_start", reason: "startup" }, fixture.ctx);
 		for (let attempt = 0; attempt < 4; attempt++) {
-			await fixture.pi.emit("before_agent_start", {
-				type: "before_agent_start", prompt: "Explain this", systemPrompt: "", systemPromptOptions: {},
-			}, fixture.ctx);
+			await userRoute(fixture, "Explain this");
 		}
 		assert.ok(fixture.ctx.notifications.some((message) => message.includes("temporarily bypassed")));
-		const events = await collectEvents(virtual.streamSimple!(
-			fixture.ctx.model,
-			{ messages: [] },
-			{ sessionId: "integration-session" },
-		));
+		const events = await dispatch(fixture);
 		assert.ok(events.some((event) => event.type === "done"));
 	} finally {
 		fixture.restore();
 	}
 });
 
-async function begin(fixture: Awaited<ReturnType<typeof setup>>, prompt = "hello"): Promise<void> {
-	await fixture.pi.emit("session_start", { type: "session_start", reason: "startup" }, fixture.ctx);
-	await fixture.pi.emit("before_agent_start", { type: "before_agent_start", prompt, systemPrompt: "", systemPromptOptions: {} }, fixture.ctx);
+type Fixture = Awaited<ReturnType<typeof setup>>;
+type Routed = { route?: { model: Model<any>; thinkingLevel: string }; error?: Error };
+
+function userMessage(text: string) {
+	return { role: "user", content: [{ type: "text", text }], timestamp: 1 };
 }
 
-function routeNotices(fixture: Awaited<ReturnType<typeof setup>>): string[] {
+function conversation(f: Fixture, extra: unknown[] = []) {
+	const turns = Array.from({ length: f.turns }, () => [
+		{ role: "assistant", content: [{ type: "toolCall", id: "t", name: "bash", arguments: {} }], stopReason: "toolUse", timestamp: 2 },
+		{ role: "toolResult", toolCallId: "t", toolName: "bash", content: [{ type: "text", text: "ok" }], isError: false, timestamp: 3 },
+	]).flat();
+	return [userMessage(f.prompt), ...turns, ...extra];
+}
+
+/** Calls the registered virtual model's route() exactly as Pi does before a request. */
+async function tryRoute(f: Fixture, request: Record<string, unknown>): Promise<Routed> {
+	const virtual = f.pi.virtualModels.get("pi-auto-model/auto");
+	assert.ok(virtual, "pi-auto-model/auto must be registered as a virtual model");
+	try {
+		const route = await virtual.route({ model: f.ctx.model, thinkingLevel: "medium", messages: conversation(f), ...request }, f.ctx);
+		return { route };
+	} catch (error) {
+		return { error: error as Error };
+	}
+}
+
+/** The first request of a user turn. Planning, notices and reservations happen here. */
+async function userRoute(f: Fixture, prompt = "hello", extra: Record<string, unknown> = {}): Promise<void> {
+	f.prompt = prompt;
+	f.turns = 0;
+	await f.pi.emit("before_agent_start", { type: "before_agent_start", prompt, systemPrompt: "", systemPromptOptions: {} }, f.ctx);
+	f.next = await tryRoute(f, { reason: "user", messages: [userMessage(prompt)], ...extra });
+}
+
+/** A request with no preceding before_agent_start, e.g. an extension-triggered turn on Pi < 1.4. */
+async function continuationRoute(f: Fixture, messages: unknown[], extra: Record<string, unknown> = {}): Promise<void> {
+	f.next = await tryRoute(f, { reason: "continuation", messages, ...extra });
+}
+
+async function begin(fixture: Fixture, prompt = "hello"): Promise<void> {
+	await fixture.pi.emit("session_start", { type: "session_start", reason: "startup" }, fixture.ctx);
+	await userRoute(fixture, prompt);
+}
+
+/** The failed-request description Pi passes to route() for reason "retry". */
+function failedBy(f: Fixture, provider: string, errorMessage: string) {
+	const model = f.ctx.modelRegistry.find(provider, provider === "openai" ? "gpt-5" : "claude-sonnet")!;
+	return { model, message: { role: "assistant", content: [], stopReason: "error", errorMessage } };
+}
+
+function routeNotices(fixture: Fixture): string[] {
 	return fixture.ctx.notifications.filter((message) => message.includes("Pi Auto Model →"));
 }
 
-async function dispatch(fixture: Awaited<ReturnType<typeof setup>>): Promise<AssistantMessageEvent[]> {
-	return collectEvents(fixture.pi.providerConfigs.get("pi-auto-model")!.streamSimple!(
-		fixture.ctx.model, { messages: [] }, { sessionId: "integration-session" },
-	));
+function errorStream(text: string): AssistantMessageEvent[] {
+	return [{ type: "error", reason: "error", error: { role: "assistant", content: [], stopReason: "error", errorMessage: text } as unknown as AssistantMessage }];
+}
+
+/**
+ * Sends one request the way Pi does: route() (unless one is pending from begin/userRoute),
+ * the physical provider stream, then message_end for the physical response.
+ */
+async function dispatch(f: Fixture, options: { reason?: string; failed?: unknown; signal?: AbortSignal } = {}): Promise<AssistantMessageEvent[]> {
+	const routed = f.next ?? await tryRoute(f, { reason: options.reason ?? "continuation", failed: options.failed, signal: options.signal });
+	f.next = undefined;
+	if (!routed.route) return errorStream(routed.error?.message ?? "routing failed");
+	const target = routed.route.model;
+	const provider = f.ctx.providers.get(target.provider);
+	assert.ok(provider, `no fake provider for ${target.provider}`);
+	const events = await collectEvents(provider.streamSimple(target, { messages: [] }, {
+		sessionId: "integration-session", signal: options.signal,
+		onResponse: async (response: { status: number; headers: Record<string, string> }) => {
+			await f.pi.emit("after_provider_response", { type: "after_provider_response", status: response.status, headers: response.headers }, f.ctx);
+		},
+	}));
+	const last = events.at(-1)!;
+	const message = (last.type === "done" ? last.message : last.type === "error" ? last.error : { role: "assistant", content: [] }) as AssistantMessage;
+	Object.assign(message, { provider: target.provider, model: target.id, api: target.api });
+	message.stopReason ??= last.type === "error" ? last.reason : "stop";
+	// Pi omits a failed response from the transcript it replays on retry.
+	if (message.stopReason !== "error" && message.stopReason !== "aborted") f.turns++;
+	await f.pi.emit("message_end", { type: "message_end", message }, f.ctx);
+	return events;
 }
 
 test("task diagnostics keep successful delivery unknown until explicit outcome and include auxiliary costs", async () => {
@@ -957,30 +967,12 @@ test("a new prompt keeps the known outcome of a task that never received agent_s
 	try {
 		await begin(f);
 		await dispatch(f);
-		await f.pi.emit("before_agent_start", { type: "before_agent_start", prompt: "next", systemPrompt: "", systemPromptOptions: {} }, f.ctx);
+		await userRoute(f, "next");
 		await f.pi.emit("session_shutdown", {}, f.ctx);
 		const events = (await readFile(join(f.root, ".pi/agent/auto-model/events.jsonl"), "utf8")).trim().split("\n").map((line) => JSON.parse(line));
 		const summaries = events.filter((event) => event.kind === "task_summary");
 		assert.equal(summaries.length, 2);
 		assert.equal(summaries[0].metadata.outcome, "failure", "not relabelled as cancelled by the next prompt");
-	} finally { f.restore(); }
-});
-
-test("timed-out authorization records task failure without a provider dispatch", async () => {
-	const f = await setup({ failover: { requestTimeoutMs: 25 } });
-	let release!: () => void;
-	f.ctx.modelRegistry.getApiKeyAndHeaders = async () => {
-		await new Promise<void>((resolve) => { release = resolve; });
-		return { ok: true, apiKey: "test-key", baseUrl: undefined, headers: undefined };
-	};
-	f.ctx.providers.set("openai", { streamSimple: () => { throw new Error("must not dispatch"); } });
-	try {
-		await begin(f);
-		assert.equal((await dispatch(f)).at(-1)?.type, "error");
-		await f.pi.emit("agent_settled", {}, f.ctx);
-		await f.pi.commands.get("auto-model")!.handler("task", f.ctx);
-		assert.match(f.ctx.notifications.at(-1)!, /Outcome: failure/);
-		release();
 	} finally { f.restore(); }
 });
 
@@ -1052,7 +1044,7 @@ test("price overrides govern preview, dispatch and cumulative tool-loop reservat
 		await f.pi.commands.get("auto-model")!.handler("plan hello", f.ctx);
 		assert.match(f.ctx.notifications.at(-1)!, /Target: openai\/gpt-5/);
 		assert.equal(calls, 0);
-		await f.pi.emit("before_agent_start", { prompt: "hello" }, f.ctx);
+		await userRoute(f, "hello");
 		assert.equal(routeNotices(f).length, 1);
 		assert.equal((await dispatch(f)).at(-1)?.type, "done");
 		const budget = JSON.parse(await readFile(join(f.root, ".pi/agent/auto-model/budget.json"), "utf8"));
@@ -1134,7 +1126,8 @@ test("failover reserves each provider at its own override price", async () => {
 	} });
 	try {
 		await begin(f);
-		assert.equal((await dispatch(f)).at(-1)?.type, "done");
+		assert.equal((await dispatch(f)).at(-1)?.type, "error");
+		assert.equal((await dispatch(f, { reason: "retry", failed: failedBy(f, "openai", "503 unavailable") })).at(-1)?.type, "done");
 		assert.deepEqual(calls, ["openai", "anthropic"]);
 		const budget = JSON.parse(await readFile(join(f.root, ".pi/agent/auto-model/budget.json"), "utf8"));
 		assert.ok(budget.usage.providers.openai.dailyUsd > 0.0016 && budget.usage.providers.openai.dailyUsd < 0.0017);
@@ -1164,7 +1157,7 @@ test("a newly blocked task cannot reuse the preceding task's approved plan", asy
 		assert.equal((await dispatch(f)).at(-1)?.type, "done");
 		await f.pi.commands.get("auto-model")!.handler("pool empty", f.ctx);
 		// Deliberately omit agent_settled to simulate an interrupted lifecycle.
-		await f.pi.emit("before_agent_start", { prompt: "hello again" }, f.ctx);
+		await userRoute(f, "hello again");
 		assert.equal((await dispatch(f)).at(-1)?.type, "error");
 		assert.equal(calls, 1);
 	} finally { f.restore(); }
@@ -1266,7 +1259,8 @@ test("failover attributes charged attempts to their actual providers", async () 
 	} });
 	try {
 		await begin(f);
-		assert.equal((await dispatch(f)).at(-1)?.type, "done");
+		assert.equal((await dispatch(f)).at(-1)?.type, "error");
+		assert.equal((await dispatch(f, { reason: "retry", failed: failedBy(f, "openai", "unavailable") })).at(-1)?.type, "done");
 		await f.pi.emit("session_shutdown", {}, f.ctx);
 		const budget = JSON.parse(await readFile(join(f.root, ".pi/agent/auto-model/budget.json"), "utf8"));
 		assert.ok(Math.abs(budget.usage.dailyUsd - 0.03) < 1e-9);
@@ -1331,7 +1325,7 @@ test("automatic routing keeps the real warm target across user turns", async () 
 	try {
 		await begin(f, "@model:anthropic/claude-sonnet hello");
 		await f.pi.emit("agent_settled", {}, f.ctx);
-		await f.pi.emit("before_agent_start", { prompt: "hello" }, f.ctx);
+		await userRoute(f, "hello");
 		const latest = f.ctx.notifications.filter((text) => text.includes("Pi Auto Model →")).at(-1);
 		assert.match(latest!, /anthropic\/claude-sonnet/);
 	} finally { f.restore(); }
@@ -1350,7 +1344,9 @@ test("preview and execution share pool, pin and budget constraints without sendi
 			if (scenario === "pin") await command.handler("pin anthropic/claude-sonnet", f.ctx);
 			await command.handler("plan hello", f.ctx);
 			const preview = f.ctx.notifications.at(-1)!;
-			await f.pi.emit("before_agent_start", { prompt: "hello" }, f.ctx);
+			// Announcing the task plans it; only the request itself reserves budget.
+			await f.pi.emit("before_agent_start", { type: "before_agent_start", prompt: "hello", systemPrompt: "", systemPromptOptions: {} }, f.ctx);
+			await assert.rejects(readFile(join(f.root, ".pi/agent/auto-model/budget.json")), { code: "ENOENT" });
 			const actual = f.ctx.notifications.filter((message) => message.includes("Pi Auto Model →")).at(-1);
 			if (scenario === "budget" || scenario === "empty-pool") {
 				assert.match(preview, /No eligible model/);
@@ -1359,7 +1355,6 @@ test("preview and execution share pool, pin and budget constraints without sendi
 				assert.match(preview, /Target: anthropic\/claude-sonnet/);
 				assert.match(actual!, /anthropic\/claude-sonnet/);
 			}
-			await assert.rejects(readFile(join(f.root, ".pi/agent/auto-model/budget.json")), { code: "ENOENT" });
 		} finally { f.restore(); }
 	}
 });
@@ -1377,7 +1372,7 @@ test("a matching rule narrows the candidates and is explained", async () => {
 		assert.match(lastRoute(f), /openai\/gpt-5/);
 		assert.doesNotMatch(lastRoute(f), /rule "/);
 		await f.pi.emit("agent_settled", {}, f.ctx);
-		await f.pi.emit("before_agent_start", { prompt: "Review this diff" }, f.ctx);
+		await userRoute(f, "Review this diff");
 		assert.match(lastRoute(f), /anthropic\/claude-sonnet[\s\S]*Why: rule "reviews"/);
 		await f.pi.commands.get("auto-model")!.handler("rules", f.ctx);
 		const output = f.ctx.notifications.at(-1) ?? "";
@@ -1391,7 +1386,7 @@ test("a manual pin disables rules", async () => {
 	try {
 		await f.pi.emit("session_start", { type: "session_start", reason: "startup" }, f.ctx);
 		await f.pi.commands.get("auto-model")!.handler("pin openai/gpt-5", f.ctx);
-		await f.pi.emit("before_agent_start", { prompt: "hello" }, f.ctx);
+		await userRoute(f, "hello");
 		assert.match(lastRoute(f), /openai\/gpt-5/);
 		assert.doesNotMatch(lastRoute(f), /rule "/);
 	} finally { f.restore(); }
@@ -1404,7 +1399,7 @@ test("a rule without an eligible model falls back to normal routing and warns on
 		await begin(f, "hello");
 		assert.match(lastRoute(f), /openai\/gpt-5[\s\S]*rule "local-only" ignored \(no eligible model\)/);
 		await f.pi.emit("agent_settled", {}, f.ctx);
-		await f.pi.emit("before_agent_start", { prompt: "hello again" }, f.ctx);
+		await userRoute(f, "hello again");
 		assert.equal(routeNotices(f).length, 2, "the request is not blocked");
 		assert.equal(f.ctx.notifications.filter((message) => warning.test(message)).length, 1);
 	} finally { f.restore(); }
@@ -1431,7 +1426,7 @@ test("compaction ends warm-target stickiness for the next task only", async () =
 		await f.pi.emit("session_compact", { type: "session_compact", reason: "threshold", compactionEntry: {}, fromExtension: false }, f.ctx);
 		await f.pi.commands.get("auto-model")!.handler("doctor", f.ctx);
 		assert.match(f.ctx.notifications.at(-1) ?? "", /Prompt cache: cold \(compaction\); next task routes fresh/);
-		await f.pi.emit("before_agent_start", { prompt: "hello" }, f.ctx);
+		await userRoute(f, "hello");
 		assert.match(lastRoute(f), /openai\/gpt-5[\s\S]*cache cold \(compaction\)/);
 		await f.pi.commands.get("auto-model")!.handler("doctor", f.ctx);
 		assert.match(f.ctx.notifications.at(-1) ?? "", /Prompt cache: warm or unknown/);
@@ -1447,7 +1442,7 @@ test("a long idle gap ends warm-target stickiness", async () => {
 		await f.pi.emit("agent_settled", {}, f.ctx);
 		const settledAt = realNow();
 		Date.now = () => settledAt + 6 * 60_000;
-		await f.pi.emit("before_agent_start", { prompt: "hello" }, f.ctx);
+		await userRoute(f, "hello");
 		assert.match(lastRoute(f), /openai\/gpt-5[\s\S]*cache cold \(idle 6m\)/);
 	} finally { Date.now = realNow; f.restore(); }
 });
@@ -1461,9 +1456,175 @@ test("a scenario shorthand routes a task kind and the plan preview shows the rul
 		const preview = f.ctx.notifications.at(-1) ?? "";
 		assert.match(preview, /Target: anthropic\/claude-sonnet/);
 		assert.match(preview, /Rules:\n {2}✗ scenario:vision: task has no images\n {2}✓ scenario:review/);
-		await f.pi.emit("before_agent_start", { prompt }, f.ctx);
+		await userRoute(f, prompt);
 		assert.match(lastRoute(f), /anthropic\/claude-sonnet[\s\S]*rule "scenario:review"/);
 		await f.pi.commands.get("auto-model")!.handler("plan hello", f.ctx);
 		assert.match(f.ctx.notifications.at(-1) ?? "", /✗ scenario:review: task is/);
+	} finally { f.restore(); }
+});
+
+// ─── Pi virtual-model contract ───────────────────────────────────
+
+test("registers auto as a Pi virtual model that cannot hide the routed target's context window", async () => {
+	const f = await setup();
+	try {
+		const definition = f.pi.virtualModels.get("pi-auto-model/auto");
+		assert.ok(definition, "auto must be registered with registerVirtualModel");
+		assert.equal(f.pi.providerConfigs.has("pi-auto-model"), false, "no ordinary provider named pi-auto-model");
+		const levels = definition.thinkingLevels ?? [];
+		for (const level of ["off", "low", "medium", "high"]) assert.ok(levels.includes(level), `thinking level ${level} is selectable`);
+		// A declared 1M window would stand in for the routed model's real window.
+		assert.equal((definition as { contextWindow?: number }).contextWindow, undefined);
+	} finally { f.restore(); }
+});
+
+test("route() returns the planned physical model and thinking level for each reason", async () => {
+	const f = await setup({ constraints: { providerAllow: ["openai"] } });
+	try {
+		await begin(f);
+		const first = f.next!.route!;
+		assert.equal(`${first.model.provider}/${first.model.id}`, "openai/gpt-5");
+		assert.ok(first.thinkingLevel);
+		for (const reason of ["continuation", "user"]) {
+			const next = await tryRoute(f, { reason });
+			assert.equal(next.route?.model.id, "gpt-5", reason);
+			assert.equal(next.route?.thinkingLevel, first.thinkingLevel, reason);
+		}
+		assert.equal(routeNotices(f).length, 1, "one task is announced once");
+	} finally { f.restore(); }
+});
+
+test("a failed physical response is retried on a fresh route, not a missing plan", async () => {
+	const f = await setup();
+	const calls: string[] = [];
+	f.ctx.providers.set("openai", { streamSimple: () => { calls.push("openai"); return streamFromEvents(errorStream("Stream ended without finish_reason")); } });
+	f.ctx.providers.set("anthropic", { streamSimple: () => { calls.push("anthropic"); return streamFromEvents([doneEvent("ok")]); } });
+	try {
+		await begin(f);
+		assert.equal((await dispatch(f)).at(-1)?.type, "error");
+		const failedTarget = calls[0];
+		const failedModel = f.ctx.modelRegistry.find(failedTarget, failedTarget === "openai" ? "gpt-5" : "claude-sonnet")!;
+		// Pi's automatic retry waits for its backoff while the run is still open.
+		await f.pi.emit("agent_end", { type: "agent_end", messages: [] }, f.ctx);
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		const failed = { model: failedModel, message: { role: "assistant", content: [], stopReason: "error", errorMessage: "Stream ended without finish_reason" } };
+		const events = await dispatch(f, { reason: "retry", failed });
+		assert.equal(events.at(-1)?.type, "done", "the retry is routed, not rejected for lack of a plan");
+		assert.equal(calls.length, 2);
+		assert.notEqual(calls[1], calls[0], "retry moves to another eligible target");
+		assert.deepEqual(f.ctx.notifications.filter((m) => /no approved route plan/i.test(m)), []);
+		assert.equal(routeNotices(f).length, 1, "the retry continues the announced task");
+	} finally { f.restore(); }
+});
+
+test("a retry stops after the configured number of failed targets", async () => {
+	const f = await setup({ failover: { maxAttempts: 2 } });
+	for (const provider of ["openai", "anthropic"]) f.ctx.providers.set(provider, { streamSimple: () => streamFromEvents(errorStream("503 unavailable")) });
+	try {
+		await begin(f);
+		const seen: string[] = [];
+		let failed: unknown;
+		for (let i = 0; i < 3; i++) {
+			const routed = f.next ?? await tryRoute(f, { reason: "retry", failed });
+			if (!routed.route) { assert.match(routed.error!.message, /attempt|failover/i); break; }
+			seen.push(routed.route.model.provider);
+			f.next = routed;
+			await dispatch(f);
+			failed = { model: routed.route.model, message: { role: "assistant", content: [], stopReason: "error", errorMessage: "503 unavailable" } };
+		}
+		assert.equal(seen.length, 2);
+		assert.notEqual(seen[0], seen[1]);
+	} finally { f.restore(); }
+});
+
+test("a context-overflow failure is recovered on retry without penalising the target", async () => {
+	const f = await setup({ constraints: { providerAllow: ["openai"] } });
+	const overflow = "prompt is too long: 215000 tokens > 200000 maximum";
+	let calls = 0;
+	f.ctx.providers.set("openai", { streamSimple: () => { calls++; return streamFromEvents(calls === 1 ? errorStream(overflow) : [doneEvent("ok")]); } });
+	try {
+		await begin(f);
+		assert.equal((await dispatch(f)).at(-1)?.type, "error");
+		const failed = { model: f.ctx.modelRegistry.find("openai", "gpt-5")!,
+			message: { role: "assistant", content: [], stopReason: "error", errorMessage: overflow } };
+		// Pi has compacted by now: the retry carries a much smaller transcript.
+		assert.equal((await dispatch(f, { reason: "retry", failed })).at(-1)?.type, "done");
+		await f.pi.commands.get("auto-model")!.handler("doctor", f.ctx);
+		assert.match(f.ctx.notifications.at(-1) ?? "", /openai\/gpt-5.*circuit closed/);
+	} finally { f.restore(); }
+});
+
+test("agent_end does not discard the route plan of a run that Pi may still retry", async () => {
+	const f = await setup();
+	f.ctx.providers.set("openai", { streamSimple: () => streamFromEvents([doneEvent("ok")]) });
+	f.ctx.providers.set("anthropic", { streamSimple: () => streamFromEvents([doneEvent("ok")]) });
+	try {
+		await begin(f);
+		await dispatch(f);
+		await f.pi.emit("agent_end", { type: "agent_end", messages: [] }, f.ctx);
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		await f.pi.emit("session_start", { type: "session_start", reason: "reload" }, f.ctx).catch(() => undefined);
+		assert.equal((await dispatch(f)).at(-1)?.type, "done");
+		assert.equal(routeNotices(f).length, 1, "same task, not re-announced");
+	} finally { f.restore(); }
+});
+
+test("direct requests are rejected while budget limits are enabled and routed otherwise", async () => {
+	const limited = await setup({ budget: { dailyUsd: 5, onExceed: "block" } });
+	const open = await setup({ constraints: { providerAllow: ["openai"] } });
+	try {
+		await limited.pi.emit("session_start", { type: "session_start", reason: "startup" }, limited.ctx);
+		const rejected = await tryRoute(limited, { reason: "direct", messages: [userMessage("summarise")] });
+		assert.match(rejected.error?.message ?? "", /direct.*budget/i);
+		await open.pi.emit("session_start", { type: "session_start", reason: "startup" }, open.ctx);
+		const allowed = await tryRoute(open, { reason: "direct", messages: [userMessage("summarise")] });
+		assert.equal(allowed.route?.model.id, "gpt-5");
+		assert.equal(routeNotices(open).length, 0, "a direct request is not an announced task");
+	} finally { limited.restore(); open.restore(); }
+});
+
+test("configured request and first-output timers are reported as not enforced for routed requests", async () => {
+	const f = await setup({ failover: { requestTimeoutMs: 1000, firstOutputTimeoutMs: 500 } });
+	const plain = await setup();
+	try {
+		await f.pi.emit("session_start", { type: "session_start", reason: "startup" }, f.ctx);
+		await plain.pi.emit("session_start", { type: "session_start", reason: "startup" }, plain.ctx);
+		const notice = f.ctx.notifications.filter((m) => /requestTimeoutMs|firstOutputTimeoutMs/.test(m));
+		assert.equal(notice.length, 1);
+		assert.match(notice[0], /retries/i);
+		assert.deepEqual(plain.ctx.notifications.filter((m) => /requestTimeoutMs|firstOutputTimeoutMs/.test(m)), []);
+	} finally { f.restore(); plain.restore(); }
+});
+
+test("an inline prefix pin is stripped from the request the physical model receives", async () => {
+	const f = await setup();
+	try {
+		await f.pi.emit("session_start", { type: "session_start", reason: "startup" }, f.ctx);
+		await userRoute(f, "@model:anthropic/claude-sonnet Explain this");
+		const result = await f.pi.emit("context", { type: "context", messages: [userMessage("@model:anthropic/claude-sonnet Explain this")] }, f.ctx);
+		assert.equal(result?.messages?.[0]?.content?.[0]?.text, "Explain this");
+	} finally { f.restore(); }
+});
+
+test("a reservation made by route() is kept when the request never reaches a provider", async () => {
+	const f = await setup({ constraints: { providerAllow: ["openai"] }, pricing: { litellm: { enabled: false } },
+		budget: { dailyUsd: 100, onExceed: "block" } });
+	try {
+		await begin(f);
+		// Pi cancelled before dispatching; the next request is routed without a message_end in between.
+		await tryRoute(f, { reason: "continuation" });
+		await f.pi.emit("session_shutdown", {}, f.ctx);
+		const budget = JSON.parse(await readFile(join(f.root, ".pi/agent/auto-model/budget.json"), "utf8"));
+		assert.ok(budget.usage.dailyUsd > 0, "undispatched reservations stay charged");
+	} finally { f.restore(); }
+});
+
+test("auto never routes to another virtual model", async () => {
+	const f = await setup({ constraints: { providerAllow: ["jev"] } });
+	(f.ctx as unknown as { models: Model<any>[] }).models.push({ ...model("jev", "auto", 0), api: "pi-virtual" } as Model<any>);
+	try {
+		await f.pi.emit("session_start", { type: "session_start", reason: "startup" }, f.ctx);
+		await userRoute(f);
+		assert.equal(f.next?.route, undefined);
 	} finally { f.restore(); }
 });

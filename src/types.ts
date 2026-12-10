@@ -301,6 +301,8 @@ export interface TaskRoutingState {
 	thinking?: ThinkingLevel;
 	profile?: TaskProfile;
 	attemptedTargetIds: string[];
+	/** Targets whose responses failed since the last success; a retry avoids them. */
+	failedTargetIds?: string[];
 	lastFailure?: RouteFailure;
 	estimatedCostUsd?: number;
 	inputTokens?: number;
