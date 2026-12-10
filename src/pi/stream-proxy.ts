@@ -1,15 +1,13 @@
 /**
- * Same-request failover via streamSimple proxy.
+ * Streaming proxy for requests that Pi Auto Model makes itself, i.e. compaction summaries.
  *
- * When the user selects pi-auto-model/auto, Pi calls this handler instead of
- * a real provider. The handler iterates through a pre-planned target list,
- * proxies the real provider's stream, and transparently fails over to the
- * next target when an error occurs before substantive output (text or tool
- * call) has been flushed to the user.
+ * Requests of the `pi-auto-model/auto` virtual model do not pass through here: Pi routes them to
+ * a physical model and dispatches them. This proxy keeps the per-attempt budget, circuit,
+ * request-timeout and first-output-timeout behaviour for the summaries the extension generates,
+ * which Pi hands to a model of our choosing and cannot retry for us.
  *
- * Key safety property: once any substantive event has been forwarded to the
- * outer stream, we never failover. This prevents duplicate tool-call
- * execution and inconsistent output.
+ * Key safety property: once any substantive event has been forwarded to the outer stream, we never
+ * fail over. This prevents duplicate tool-call execution and inconsistent output.
  */
 import { randomUUID } from "node:crypto";
 import {
@@ -21,6 +19,7 @@ import {
 	type Model,
 	type Api,
 	type SimpleStreamOptions,
+	normalizeContext,
 } from "@earendil-works/pi-ai";
 import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
 import type { RouteTarget, TaskProfile, ThinkingLevel } from "../types.ts";
@@ -272,7 +271,7 @@ function adaptContext(
  * Non-text parts are preserved.  Messages other than the last user
  * message are returned unchanged.
  */
-function stripPrefixFromLastUserMessage(
+export function stripPrefixFromLastUserMessage(
 	messages: Context["messages"],
 	prefix: string,
 ): Context["messages"] {
@@ -288,6 +287,15 @@ function stripPrefixFromLastUserMessage(
 
 	const lastMessage = messages[lastIndex];
 	const content = lastMessage.content;
+	if (typeof content === "string") {
+		const trimmed = content.trimStart();
+		if (!trimmed.toLowerCase().startsWith(prefix.toLowerCase())) return messages;
+		return [
+			...messages.slice(0, lastIndex),
+			{ ...lastMessage, content: trimmed.slice(prefix.length).replace(/^\s+/, "") } as typeof lastMessage,
+			...messages.slice(lastIndex + 1),
+		];
+	}
 	if (!Array.isArray(content)) return messages;
 
 	const strippedContent = content.map((part) => {
@@ -440,7 +448,7 @@ async function runFailoverLoop(
 		};
 		try {
 			attempts++;
-			const inner = provider.streamSimple(requestModel, adaptContext(context, target, plan.apisUsed, plan.prefixToStrip), {
+			const inner = provider.streamSimple(requestModel, normalizeContext(adaptContext(context, target, plan.apisUsed, plan.prefixToStrip)), {
 				...options, signal, apiKey: auth.apiKey, env: auth.env,
 				headers: { ...auth.headers, ...(options?.headers as Record<string, string>) },
 				maxTokens: pending.profile.constraints.requiredOutputTokens,

@@ -1,6 +1,5 @@
 import type {
 	BeforeAgentStartEvent,
-	AgentEndEvent,
 	AgentSettledEvent,
 	MessageEndEvent,
 	MessageUpdateEvent,
@@ -10,14 +9,15 @@ import type {
 	ContextEvent,
 	ExtensionAPI,
 	ExtensionContext,
+	ModelRoute,
+	ModelRouteRequest,
 	SessionShutdownEvent,
 	SessionBeforeForkEvent,
 	SessionBeforeSwitchEvent,
 	SessionCompactEvent,
 	SessionStartEvent,
 } from "@earendil-works/pi-coding-agent";
-import type { Model } from "@earendil-works/pi-ai";
-import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
+import { isContextOverflow, type AssistantMessage, type Model } from "@earendil-works/pi-ai";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { homedir } from "node:os";
@@ -28,9 +28,8 @@ import {
 	contextHasContextUsage,
 } from "../src/pi/capability-probe.ts";
 import {
-	createStreamProxyHandler,
+	stripPrefixFromLastUserMessage,
 	type PendingStreamRequest,
-	type AttemptResult,
 } from "../src/pi/stream-proxy.ts";
 import {
 	handleModelSelect,
@@ -68,6 +67,7 @@ import { appendDecision } from "../src/storage/jsonl.ts";
 import {
 	BudgetLedger,
 	estimateCost,
+	type BudgetConfig,
 	type BudgetReservation,
 } from "../src/budget/budget.ts";
 import { analyzeTask } from "../src/task/local-analyzer.ts";
@@ -103,12 +103,12 @@ import {
 	isAutoModel,
 	AUTO_MODEL_ID,
 	AUTO_MODEL_PROVIDER,
-	registerAutoModelProvider,
+	registerAutoModel,
 } from "../src/pi/auto-model.ts";
 import { clearAutoModelStatus, updateAutoModelStatus } from "../src/ui/status.ts";
 import { UnifiedEventStore } from "../src/observability/event-store.ts";
 import { QualityLearning } from "../src/routing/quality-learning.ts";
-import { classifyProviderError } from "../src/health/provider-errors.ts";
+import { classifyDetailedError } from "../src/health/provider-errors.ts";
 import { deriveCapabilityPrior, tierRank } from "../src/models/capability.ts";
 import {
 	DEFAULT_LITELLM_REFRESH_HOURS,
@@ -123,6 +123,21 @@ import {
 	resolveModelPrice,
 	type ResolvedModelPrice,
 } from "../src/pricing/price-catalog.ts";
+
+/** One routed request that Pi has not finished yet; settled by message_end. */
+interface InflightAttempt {
+	attemptId: string;
+	requestId: string;
+	target: RouteTarget;
+	startedAt: number;
+	reservation?: BudgetReservation;
+	probing: boolean;
+	status?: number;
+	firstOutputAt?: number;
+	/** Quota headers of this response only; another provider's headers must never reach it. */
+	quota?: ProviderQuotaObservation;
+	estimateUsd: number;
+}
 
 /**
  * Result of the normal routing pipeline in before_agent_start.
@@ -247,24 +262,18 @@ export default function autoModel(pi: ExtensionAPI): void {
 	const quality = new QualityLearning();
 	const piProbe = probePiCapabilities(pi);
 
-	// ─── Stream proxy shared state ───────────────────────────────
+	// ─── Routing state ───────────────────────────────────────────
 	// One plan per session prevents forks and parallel SDK sessions from
 	// consuming or mutating each other's tool-loop route.
 	const pendingStreams = new Map<string, PendingStreamRequest>();
-	const reservations = new Map<string, BudgetReservation>();
 	const routerHealth = new Map<string, { failures: number; bypassUntil?: number }>();
-	// A run can emit agent_start again during tool-loop continuations.
-	const runRouted = new Set<string>();
-	// Runs started without before_agent_start, waiting for their first context
-	// event to see the triggering message.
-	const runAwaitingRoute = new Set<string>();
+	// Sessions whose current task was intentionally stopped (budget, pin, pool); route() must
+	// not replan it into a different decision.
+	const blockedRuns = new Set<string>();
+	// The request Pi has routed but not yet settled with a message_end, per session.
+	const inflight = new Map<string, InflightAttempt>();
 	// Rules already reported as unusable, per session, so each is reported once.
 	const ignoredRuleNotices = new Map<string, Set<string>>();
-	let modelRegistry: ModelRegistry | undefined;
-	const pendingFor = (sessionId?: string): PendingStreamRequest | undefined => {
-		if (sessionId) return pendingStreams.get(sessionId);
-		return pendingStreams.size === 1 ? pendingStreams.values().next().value : undefined;
-	};
 	const recordRouterFailure = (sessionId: string): void => {
 		const current = routerHealth.get(sessionId) ?? { failures: 0 };
 		current.failures++;
@@ -315,202 +324,213 @@ export default function autoModel(pi: ExtensionAPI): void {
 			}),
 		]));
 
-	const streamProxyHandler = createStreamProxyHandler({
-		getRegistry: () => modelRegistry,
-		circuits,
-		getPendingStream: pendingFor,
-		onRequestStopped: (request, timedOut) => {
-			const task = store.get(request.sessionId)?.activeTask;
-			if (task?.requestId !== request.requestId) return;
-			task.finalAttemptSuccess = false;
-			task.finalAttemptAborted = !timedOut;
-		},
-		beforeAttempt: async (target, request, context) => {
-			const state = store.get(request.sessionId);
-			if (!state?.activeTask || !request.attemptId) return "missing active task or dispatch identity";
-			return state.lock.run(async () => {
-				const task = state.activeTask;
-				if (!task || task.requestId !== request.requestId) return "active task does not match this request";
-				const config = configs.get(state.sessionId) ?? DEFAULT_CONFIG;
-				const inputTokens = Math.max(task.inputTokens ?? 0, requestContextTokens(context));
-				const profile = { ...request.profile, constraints: {
-					...request.profile.constraints,
-					requiredContextTokens: inputTokens,
-					requiresVision: request.profile.constraints.requiresVision || JSON.stringify(context.messages, (key, value) => key === "data" ? "" : value).includes('"type":"image"'),
-				} };
-				const failure = hardConstraintFailure(target, profile, inputTokens, { source: config.capabilitySource, overrides: config.benchmarkOverrides });
-				if (failure) return failure;
-				const prices = resolvePrices(config, request.targets);
-				const estimate = estimateCost(target, inputTokens, profile, prices.get(target.id));
-				const limits = { ...config.budget, maxUsdPerTask: config.budget.maxUsdPerTask === undefined
-					? undefined : Math.max(0, config.budget.maxUsdPerTask - (task.budgetSpentUsd ?? 0)) };
-				const initial = budgetLedger.evaluate(estimate, target.model.provider, limits, Date.now(), state.sessionId);
-				if (initial.action === "block" || initial.action === "avoid") return `budget ${initial.action}: ${initial.exceeded.join(", ")}`;
-				if (initial.action === "downgrade" && request.targets.some((candidate) =>
-					candidate.id !== target.id && estimateCost(candidate, inputTokens, profile, prices.get(candidate.id)) < estimate)) return "budget requires a cheaper route";
-				const at = Date.now();
-				const decision = await budgetLedger.reserve(target.model.provider, estimate, limits, at, state.sessionId);
-				if (decision.action === "block" || decision.action === "avoid") return `budget reservation ${decision.action}: ${decision.exceeded.join(", ")}`;
-				reservations.set(request.attemptId!, { provider: target.model.provider, estimate, at, sessionId: state.sessionId });
-				task.budgetSpentUsd = (task.budgetSpentUsd ?? 0) + estimate;
-				task.attemptCount = (task.attemptCount ?? 0) + 1;
-				task.unknownCostAttempts = (task.unknownCostAttempts ?? 0) + 1;
-				return true;
+	// ─── Virtual-model routing ───────────────────────────────────
+	// Pi calls route() before every request of the virtual model, after before_agent_start has
+	// planned the task. Failover is Pi's own retry: a failed response comes back as reason
+	// "retry" with the failed target, and we pick the next ranked target.
+	const routeError = (text: string): Error => new Error(`Pi Auto Model: ${text}`);
+	const hasBudgetLimits = (budget: BudgetConfig): boolean =>
+		[budget.maxUsdPerTask, budget.sessionUsd, budget.dailyUsd, budget.monthlyUsd].some((limit) => limit !== undefined) ||
+		Object.values(budget.providers ?? {}).some((limit) => limit.dailyUsd !== undefined || limit.monthlyUsd !== undefined);
+	const imagesOf = (messages: readonly unknown[]): BeforeAgentStartEvent["images"] => {
+		const last = [...messages].reverse().find((message) => (message as { role?: string }).role === "user") as { content?: unknown } | undefined;
+		return Array.isArray(last?.content) ? last.content.filter((part: { type?: string }) => part?.type === "image") : undefined;
+	};
+
+	/** Gives up an unsettled attempt. Its reservation stays charged: without a response there is no cost to reconcile. */
+	function dropInflight(sessionId: string): void {
+		const attempt = inflight.get(sessionId);
+		if (!attempt) return;
+		inflight.delete(sessionId);
+		if (attempt.probing) circuits.releaseProbe(attempt.target.id);
+	}
+
+	/** Reserves budget for one request, with the checks every dispatch used to make. Returns true or the reason. */
+	async function reserveAttempt(
+		state: SessionRuntimeState,
+		target: RouteTarget,
+		pending: PendingStreamRequest,
+		messages: readonly unknown[],
+		attemptId: string,
+	): Promise<boolean | string> {
+		return state.lock.run(async () => {
+			const task = state.activeTask;
+			if (!task) return "missing active task";
+			const config = configs.get(state.sessionId) ?? DEFAULT_CONFIG;
+			const inputTokens = Math.max(task.inputTokens ?? 0, requestContextTokens({ messages: messages as never }));
+			const profile = { ...pending.profile, constraints: {
+				...pending.profile.constraints,
+				requiredContextTokens: inputTokens,
+				requiredOutputTokens: Math.min(AUTO_MODEL_MAX_TOKENS, target.model.maxTokens),
+				requiresVision: pending.profile.constraints.requiresVision || JSON.stringify(messages, (key, value) => key === "data" ? "" : value).includes('"type":"image"'),
+			} };
+			const failure = hardConstraintFailure(target, profile, inputTokens, { source: config.capabilitySource, overrides: config.benchmarkOverrides });
+			if (failure) return failure;
+			const prices = resolvePrices(config, pending.targets);
+			const estimate = estimateCost(target, inputTokens, profile, prices.get(target.id));
+			const limits = { ...config.budget, maxUsdPerTask: config.budget.maxUsdPerTask === undefined
+				? undefined : Math.max(0, config.budget.maxUsdPerTask - (task.budgetSpentUsd ?? 0)) };
+			const initial = budgetLedger.evaluate(estimate, target.model.provider, limits, Date.now(), state.sessionId);
+			if (initial.action === "block" || initial.action === "avoid") return `budget ${initial.action}: ${initial.exceeded.join(", ")}`;
+			if (initial.action === "downgrade" && pending.targets.some((candidate) =>
+				candidate.id !== target.id && estimateCost(candidate, inputTokens, profile, prices.get(candidate.id)) < estimate)) return "budget requires a cheaper route";
+			const at = Date.now();
+			const decision = await budgetLedger.reserve(target.model.provider, estimate, limits, at, state.sessionId);
+			if (decision.action === "block" || decision.action === "avoid") return `budget reservation ${decision.action}: ${decision.exceeded.join(", ")}`;
+			inflight.set(state.sessionId, { attemptId, requestId: task.requestId, target, startedAt: at, probing: false, estimateUsd: estimate,
+				reservation: { provider: target.model.provider, estimate, at, sessionId: state.sessionId } });
+			task.budgetSpentUsd = (task.budgetSpentUsd ?? 0) + estimate;
+			task.attemptCount = (task.attemptCount ?? 0) + 1;
+			task.unknownCostAttempts = (task.unknownCostAttempts ?? 0) + 1;
+			return true;
+		});
+	}
+
+	async function routeDirect(request: ModelRouteRequest, ctx: ExtensionContext, state: SessionRuntimeState, config: AutoModelConfig): Promise<ModelRoute> {
+		// A direct request has no agent loop, so nothing would settle a per-request reservation.
+		if (hasBudgetLimits(config.budget)) {
+			throw routeError("direct requests are not available while budget limits are enabled; they cannot be reserved or reconciled. Use a concrete model for this call.");
+		}
+		const prompt = latestPromptText(request.messages as unknown as ContextEvent["messages"]);
+		const outcome = await applyAutoRoute({ prompt, images: imagesOf(request.messages) } as BeforeAgentStartEvent, ctx,
+			{ ...state, activeTask: undefined }, config, "direct", false, true, "extension");
+		if (outcome.status !== "routed" || !outcome.plan) throw routeError("no eligible model for this direct request.");
+		return { model: outcome.plan.target.model, thinkingLevel: outcome.plan.thinking };
+	}
+
+	async function routeRequest(request: ModelRouteRequest, ctx: ExtensionContext): Promise<ModelRoute> {
+		if (!contextIsCompatible(ctx)) throw routeError("disabled for an incompatible Pi context.");
+		const state = stateForContext(store, ctx);
+		const sessionId = state.sessionId;
+		const config = configs.get(sessionId) ?? DEFAULT_CONFIG;
+		if (request.reason === "direct") return routeDirect(request, ctx, state, config);
+		// Pi gave up on a request it routed earlier without a response (cancelled before dispatch).
+		dropInflight(sessionId);
+
+		let pending = pendingStreams.get(sessionId);
+		if (!pending) {
+			if (blockedRuns.has(sessionId)) throw routeError("this task was stopped by your routing configuration; see the earlier notice.");
+			// No before_agent_start planned this run, e.g. an extension-triggered turn on Pi < 1.4.
+			const messages = request.messages as unknown as ContextEvent["messages"];
+			await routeRun({ type: "before_agent_start", prompt: latestPromptText(messages), images: imagesOf(request.messages),
+				systemPrompt: "", systemPromptOptions: {} } as unknown as BeforeAgentStartEvent, ctx, false);
+			pending = pendingStreams.get(sessionId);
+			if (!pending) throw routeError(state.activation === "active"
+				? "no approved route for this task; see the earlier notice."
+				: "not active for this session. Select pi-auto-model/auto to enable it.");
+		}
+		const task = state.activeTask;
+		if (!task) throw routeError("no active task for this request.");
+		task.failedTargetIds ??= [];
+
+		let candidates: readonly RouteTarget[] = pending.targets;
+		if (request.reason === "retry" && request.failed) {
+			const failedId = modelTargetId(request.failed.model);
+			const overflow = isContextOverflow(request.failed.message, request.failed.model.contextWindow);
+			const aborted = request.failed.message.stopReason === "aborted";
+			// A context overflow is the transcript's fault, not the target's: Pi compacts, then the same target runs again.
+			if (!overflow && !aborted && !task.failedTargetIds.includes(failedId)) task.failedTargetIds.push(failedId);
+			if (task.failedTargetIds.length >= Math.max(1, config.failover.maxAttempts)) {
+				throw routeError(`failover attempt limit reached after ${task.failedTargetIds.length} failed target(s).`);
+			}
+			if (!overflow) {
+				const next = chooseFailoverTarget(pending.targets, failedId, task.failedTargetIds, config.aliases);
+				candidates = next ? [next, ...pending.targets.filter((target) => target.id !== next.id && !task.failedTargetIds!.includes(target.id))] : [];
+			}
+		}
+
+		let lastReason = request.reason === "retry"
+			? `no other approved target remains after ${request.failed ? modelTargetId(request.failed.model) : "the failed request"}`
+			: "no approved target is available";
+		for (const target of candidates) {
+			if (circuits.isOpen(target.id)) { lastReason = `${target.id} is unavailable (circuit open)`; continue; }
+			const probing = circuits.getState(target.id) === "half-open";
+			if (probing && !circuits.tryAcquireProbe(target.id)) continue;
+			const attemptId = randomUUID();
+			let allowed: boolean | string;
+			try { allowed = await reserveAttempt(state, target, { ...pending, attemptId }, request.messages, attemptId); }
+			catch (error) { allowed = `policy check failed: ${errorMessage(error)}`; }
+			if (allowed !== true) {
+				if (probing) circuits.releaseProbe(target.id);
+				lastReason = typeof allowed === "string" ? `${target.id}: ${allowed}` : `${target.id} was blocked by routing policy`;
+				continue;
+			}
+			const attempt = inflight.get(sessionId);
+			if (attempt) attempt.probing = probing;
+			task.routeTargetId = target.id;
+			task.streamStarted = false;
+			pendingStreams.set(sessionId, {
+				...pending,
+				apisUsed: [...new Set([...pending.apisUsed, target.model.api])],
+				targets: [target, ...pending.targets.filter((candidate) => candidate.id !== target.id)],
 			});
-		},
-		onAttemptResponse: (target, status, headers, request) => {
-			const state = store.get(request.sessionId);
-			if (!state?.activeTask || state.activeTask.requestId !== request.requestId) return;
-			const now = Date.now();
-			const observation = quotaAdapters.observe(target.model.provider, headers, now);
-			if (observation) {
-				state.activeTask.quotaObservation = mergeQuotaObservation(
-					state.activeTask.quotaObservation,
-					observation,
-				);
-				events.record({
-					id: `quota-${state.activeTask.requestId}-${now}`,
-					requestId: state.activeTask.requestId,
-					sessionId: state.sessionId,
-					kind: "quota_observation",
-					at: now,
-					targetId: target.id,
-					provider: target.model.provider,
-					source: observation.source,
-					metadata: { uvi: observation.uvi, retryAt: observation.retryAt },
-				});
-			}
-		},
-		onAttemptSettled: async (result: AttemptResult, request) => {
-			if (result.notDispatched) {
-				const reservation = request.attemptId ? reservations.get(request.attemptId) : undefined;
-				if (request.attemptId) reservations.delete(request.attemptId);
-				if (!reservation) return;
-				await budgetLedger.reconcile(reservation, 0);
-				const task = store.get(request.sessionId)?.activeTask;
-				if (task?.requestId !== request.requestId) return;
-				task.budgetSpentUsd = Math.max(0, (task.budgetSpentUsd ?? 0) - reservation.estimate);
-				task.attemptCount = Math.max(0, (task.attemptCount ?? 0) - 1);
-				task.unknownCostAttempts = Math.max(0, (task.unknownCostAttempts ?? 0) - 1);
-				return;
-			}
-			const active = store.get(request.sessionId)?.activeTask;
-			if (active?.requestId === request.requestId) {
-				active.finalAttemptSuccess = result.success;
-				active.finalAttemptAborted = result.aborted;
-			}
-			const reservation = request.attemptId ? reservations.get(request.attemptId) : undefined;
-			if (request.attemptId) reservations.delete(request.attemptId);
-			const usage = result.message?.usage;
-			const cost = usage?.cost?.total;
-			const knownCost = typeof cost === "number" && Number.isFinite(cost) && cost > 0;
-			if (reservation && knownCost) await budgetLedger.reconcile(reservation, cost);
-			const state = store.get(request.sessionId);
-			if (!state?.activeTask || state.activeTask.requestId !== request.requestId) return;
-			if (reservation && knownCost) state.activeTask.budgetSpentUsd = (state.activeTask.budgetSpentUsd ?? 0) + cost - reservation.estimate;
-			if (reservation && knownCost) state.activeTask.unknownCostAttempts = Math.max(0, (state.activeTask.unknownCostAttempts ?? 0) - 1);
-			// Successes are recorded once per task at settlement so long tool loops do not dominate.
-			// Timeouts and cancellations say nothing about the target's reliability.
-			if (!result.success && !result.aborted && !result.timedOut) {
-				quality.record(result.target.id, result.target.model.provider, request.profile.kinds, false);
-			}
-			const now = Date.now();
-			const attemptEstimate = reservation?.estimate ?? (state.activeTask.profile
-				? estimateCost(result.target, state.activeTask.inputTokens ?? 0, state.activeTask.profile,
-					resolvePrices(configs.get(state.sessionId) ?? DEFAULT_CONFIG, [result.target]).get(result.target.id))
-				: state.activeTask.estimatedCostUsd);
-			if (usage) {
-				metrics.recordActual({ targetId: result.target.id, estimatedCostUsd: attemptEstimate ?? 0,
-					actualCostUsd: knownCost ? cost : 0, costKnown: knownCost,
-					inputTokens: usage.input ?? 0, outputTokens: usage.output ?? 0,
-					cacheReadTokens: usage.cacheRead ?? 0, cacheWriteTokens: usage.cacheWrite ?? 0 });
-				events.record({ id: `usage-${request.attemptId}`, requestId: request.requestId, sessionId: request.sessionId,
-					kind: "usage_actual", at: now, targetId: result.target.id, provider: result.target.model.provider,
-					costUsd: knownCost ? cost : undefined, metadata: { attemptId: request.attemptId, estimatedCostUsd: attemptEstimate,
-						inputTokens: usage.input, outputTokens: usage.output, cacheReadTokens: usage.cacheRead, cacheWriteTokens: usage.cacheWrite } });
-			}
-			metrics.record({
-				targetId: result.target.id,
-				success: result.success,
-				latencyMs: result.latencyMs,
-				ttftMs: result.ttftMs,
-				estimatedCostUsd: attemptEstimate,
-				status: result.status || undefined,
-				quotaObservation: quotaAdapters.observe(result.target.model.provider, result.headers, now),
-				failover: !result.success && result.retryable,
-			});
-			if (!state.activeTask.attemptedTargetIds.includes(result.target.id)) {
-				state.activeTask.attemptedTargetIds.push(result.target.id);
-			}
-			state.lastFailedRoute = result.retryable ? {
-				targetId: result.target.id, status: result.status || 503, at: now,
-				attemptedTargetIds: [...state.activeTask.attemptedTargetIds],
-			} : undefined;
-			events.record({
-				id: `proxy-response-${request.attemptId}`,
-				requestId: state.activeTask.requestId,
-				sessionId: state.sessionId,
-				kind: "provider_response",
-				at: now,
-				metadata: { attemptId: request.attemptId, ttftMs: result.ttftMs, plannedTargetId: state.lastDecision?.targetId, retryable: result.retryable },
-				targetId: result.target.id,
-				provider: result.target.model.provider,
-				status: result.status || undefined,
-				success: result.success,
-				latencyMs: result.latencyMs,
-			});
-			if (!result.success && result.retryable) {
-				events.record({
-					id: `proxy-failover-${request.attemptId}`,
-					requestId: state.activeTask.requestId,
-					sessionId: state.sessionId,
-					kind: "failover",
-					at: now,
-					targetId: result.target.id,
-					provider: result.target.model.provider,
-					status: result.status || undefined,
-					metadata: { retryable: true, inRequest: true },
-				});
-			}
-			// Mark as recorded so agent_settled doesn't double-record.
-			state.activeTask.resultRecorded = true;
-			void metrics.flush().catch(() => {});
-		},
-		onTargetCommitted: (target, request) => {
-			const state = store.get(request.sessionId);
-			if (!state?.activeTask || state.activeTask.requestId !== request.requestId ||
-				pendingStreams.get(request.sessionId)?.requestId !== request.requestId) return;
-			state.activeTask.routeTargetId = target.id;
-			const updatedRequest = {
-				...request,
-				apisUsed: [...new Set([...request.apisUsed, target.model.api])],
-				targets: [target, ...request.targets.filter((candidate) => candidate.id !== target.id)],
-			};
-			pendingStreams.set(request.sessionId, updatedRequest);
 			state.sessionRoute = {
-				provider: target.model.provider,
-				modelId: target.model.id,
-				thinking: request.thinking,
-				apisUsed: [
-					...new Set([
-						...(state.sessionRoute.apisUsed ?? []),
-						target.model.api,
-					]),
-				],
+				provider: target.model.provider, modelId: target.model.id, thinking: pending.thinking,
+				apisUsed: [...new Set([...(state.sessionRoute.apisUsed ?? []), target.model.api])],
 			};
 			state.updatedAt = Date.now();
-		},
-		onInternalError: (_error, sessionId) => {
-			if (sessionId) recordRouterFailure(sessionId);
-		},
-	});
+			return { model: target.model, thinkingLevel: pending.thinking };
+		}
+		throw routeError(`${lastReason}.`);
+	}
 
-	registerAutoModelProvider(pi, streamProxyHandler);
+	/** Settles the request Pi finished: budget, circuit, quota, metrics and learning for the physical target that answered. */
+	async function settleAttempt(state: SessionRuntimeState, attempt: InflightAttempt, message: AssistantMessage): Promise<void> {
+		const task = state.activeTask?.requestId === attempt.requestId ? state.activeTask : undefined;
+		const { target } = attempt;
+		const aborted = message.stopReason === "aborted";
+		const success = message.stopReason !== "error" && !aborted;
+		const overflow = !success && !aborted && isContextOverflow(message, target.model.contextWindow);
+		const errorText = message.errorMessage ?? "";
+		const status = attempt.status !== undefined && attempt.status >= 400 ? attempt.status : success ? attempt.status || 200 : 503;
+		const classification = classifyDetailedError(status, errorText, task?.streamStarted ?? false);
+		const retryable = !success && !aborted && !overflow && !task?.streamStarted && classification.retryable;
+		const now = Date.now();
+		if (attempt.probing) circuits.releaseProbe(target.id);
+		if (success || (!aborted && !overflow && classification.opensCircuit)) circuits.record(target.id, status, now, attempt.quota?.retryAt);
+		const usage = message.usage;
+		const cost = usage?.cost?.total;
+		const knownCost = typeof cost === "number" && Number.isFinite(cost) && cost > 0;
+		if (attempt.reservation && knownCost) await budgetLedger.reconcile(attempt.reservation, cost);
+		if (!task) return;
+		if (attempt.reservation && knownCost) {
+			task.budgetSpentUsd = (task.budgetSpentUsd ?? 0) + cost - attempt.reservation.estimate;
+			task.unknownCostAttempts = Math.max(0, (task.unknownCostAttempts ?? 0) - 1);
+		}
+		task.finalAttemptSuccess = success;
+		task.finalAttemptAborted = aborted;
+		if (success) task.failedTargetIds = [];
+		if (!success && !aborted && !overflow) quality.record(target.id, target.model.provider, task.profile?.kinds ?? ["mixed"], false);
+		if (usage) {
+			metrics.recordActual({ targetId: target.id, estimatedCostUsd: attempt.estimateUsd, actualCostUsd: knownCost ? cost : 0, costKnown: knownCost,
+				inputTokens: usage.input ?? 0, outputTokens: usage.output ?? 0,
+				cacheReadTokens: usage.cacheRead ?? 0, cacheWriteTokens: usage.cacheWrite ?? 0 });
+			events.record({ id: `usage-${attempt.attemptId}`, requestId: attempt.requestId, sessionId: state.sessionId,
+				kind: "usage_actual", at: now, targetId: target.id, provider: target.model.provider,
+				costUsd: knownCost ? cost : undefined, metadata: { attemptId: attempt.attemptId, estimatedCostUsd: attempt.estimateUsd,
+					inputTokens: usage.input, outputTokens: usage.output, cacheReadTokens: usage.cacheRead, cacheWriteTokens: usage.cacheWrite } });
+		}
+		metrics.record({ targetId: target.id, success, latencyMs: now - attempt.startedAt,
+			ttftMs: attempt.firstOutputAt === undefined ? undefined : attempt.firstOutputAt - attempt.startedAt,
+			estimatedCostUsd: attempt.estimateUsd, status: attempt.status || undefined, failover: retryable,
+			quotaObservation: attempt.quota });
+		if (!task.attemptedTargetIds.includes(target.id)) task.attemptedTargetIds.push(target.id);
+		state.lastFailedRoute = retryable ? { targetId: target.id, status, at: now, attemptedTargetIds: [...task.attemptedTargetIds] } : undefined;
+		events.record({ id: `response-${attempt.attemptId}`, requestId: task.requestId, sessionId: state.sessionId, kind: "provider_response",
+			at: now, targetId: target.id, provider: target.model.provider, status: attempt.status || undefined, success, latencyMs: now - attempt.startedAt,
+			metadata: { attemptId: attempt.attemptId, retryable, overflow } });
+		if (retryable) events.record({ id: `failover-${attempt.attemptId}`, requestId: task.requestId, sessionId: state.sessionId, kind: "failover",
+			at: now, targetId: target.id, provider: target.model.provider, status, metadata: { retryable: true, inRequest: false } });
+		task.resultRecorded = true;
+		void metrics.flush().catch(() => {});
+	}
 
 	if (!piProbe.ok) {
 		registerUnavailableAutoModelCommand(pi, piProbe.missing);
 		return;
 	}
+
+	registerAutoModel(pi, (request, ctx) => routeRequest(request, ctx));
 
 	registerAutoModelCommand(
 		pi,
@@ -535,7 +555,6 @@ export default function autoModel(pi: ExtensionAPI): void {
 			return path;
 		},
 		(event) => events.record(event),
-		() => piProbe.optional.retryProviderRequest === true,
 		(ctx) => {
 			const config = configs.get(ctx.sessionManager.getSessionId()) ?? DEFAULT_CONFIG;
 			return resolvePrices(config, resolvePiCandidates(ctx, config.constraints).targets);
@@ -566,7 +585,6 @@ export default function autoModel(pi: ExtensionAPI): void {
 			if (!contextIsCompatible(ctx)) {
 				return;
 			}
-			modelRegistry = ctx.modelRegistry;
 			handleSessionStart(_event, ctx, store);
 			await metrics.load(metricsPath);
 			await ensurePriceCache();
@@ -592,6 +610,9 @@ export default function autoModel(pi: ExtensionAPI): void {
 			state.routingPool = config.pool;
 			if (config.pool && !config.pools[config.pool]) {
 				ctx.ui.notify(`Pi Auto Model: configured pool "${config.pool}" was not found. Using all eligible models.`, "warning");
+			}
+			if (config.failover.requestTimeoutMs !== undefined || config.failover.firstOutputTimeoutMs !== undefined) {
+				ctx.ui.notify("Pi Auto Model: failover.requestTimeoutMs and failover.firstOutputTimeoutMs are not enforced for routed requests. Pi retries a failed request on the next target, but it cannot cancel one that is still running. They still apply to compaction summaries.", "warning");
 			}
 			if (config.diagnostics?.length) {
 				ctx.ui.notify(`Pi Auto Model: ${config.diagnostics.length} configuration issue(s). Run /auto-model doctor for details.`, "warning");
@@ -641,24 +662,10 @@ export default function autoModel(pi: ExtensionAPI): void {
 		}),
 	);
 
-	// Extension-triggered turns (e.g. sendMessage with triggerTurn) start
-	// without before_agent_start. Their triggering message is only appended
-	// after agent_start, so routing waits for the first context event.
-	pi.on("agent_start", safeHandler<unknown>("agent_start", (_event, ctx) => {
-		const sessionId = ctx.sessionManager.getSessionId();
-		if (runRouted.has(sessionId) || !isAutoModel(ctx.model)) return;
-		runRouted.add(sessionId);
-		runAwaitingRoute.add(sessionId);
-	}));
-
-	pi.on("context", safeHandler<ContextEvent>("context", async (event, ctx) => {
-		const sessionId = ctx.sessionManager.getSessionId();
-		if (!runAwaitingRoute.delete(sessionId) || !isAutoModel(ctx.model)) return;
-		await routeRun({ type: "before_agent_start", prompt: latestPromptText(event.messages) } as BeforeAgentStartEvent, ctx, false);
-	}));
-
+	// Pi announces a run to extensions only for turns it can describe up front (user prompts, and
+	// extension messages on Pi >= 1.4). Every other request is planned by route() from its messages.
 	pi.on("before_agent_start", safeHandler<BeforeAgentStartEvent>("before_agent_start", async (event, ctx) => {
-		runRouted.add(ctx.sessionManager.getSessionId());
+		blockedRuns.delete(ctx.sessionManager.getSessionId());
 		// Pi >= 1.4 also emits this for idle sendMessage(..., { triggerTurn }) runs:
 		// messageType "custom" with `message` and no `prompt`. Route those on the
 		// message text as extension turns (no prefix pins, no first-prompt credit).
@@ -671,7 +678,15 @@ export default function autoModel(pi: ExtensionAPI): void {
 		await routeRun(event, ctx, true);
 	}));
 
-	async function routeRun(_event: BeforeAgentStartEvent, ctx: ExtensionContext, fromUserPrompt: boolean): Promise<void> {
+	/** Plans one task and records whether it may run, so route() never replans a blocked one. */
+	async function routeRun(event: BeforeAgentStartEvent, ctx: ExtensionContext, fromUserPrompt: boolean): Promise<void> {
+		await planRun(event, ctx, fromUserPrompt);
+		const sessionId = ctx.sessionManager.getSessionId();
+		if (pendingStreams.has(sessionId)) blockedRuns.delete(sessionId);
+		else blockedRuns.add(sessionId);
+	}
+
+	async function planRun(_event: BeforeAgentStartEvent, ctx: ExtensionContext, fromUserPrompt: boolean): Promise<void> {
 		if (!contextIsCompatible(ctx)) {
 			return;
 		}
@@ -1137,10 +1152,8 @@ export default function autoModel(pi: ExtensionAPI): void {
 				return { status: "routed", plan: { ...effectivePlan, thinking }, ruleTrace };
 			}
 
-			// Store the ranked target list for the streamSimple proxy.
-			// The model stays as pi-auto-model/auto; the proxy will call
-			// the real provider's streamSimple internally and fail over
-			// if the first target errors before substantive output.
+			// Store the ranked target list for route(). The selected model stays
+			// pi-auto-model/auto; Pi dispatches each request to the routed physical model.
 			const proxyTargets = [
 				effectivePlan.target,
 				...(effectivePlan.rankedTargets ?? []).filter(
@@ -1164,11 +1177,7 @@ export default function autoModel(pi: ExtensionAPI): void {
 			};
 			pendingStreams.set(state.sessionId, pendingStream);
 
-			// Set thinking level for UI consistency. The proxy will also
-			// pass this to the real provider via options.reasoning.
-			pi.setThinkingLevel(thinking);
-
-			// Update sessionRoute optimistically (proxy may update on failover).
+			// Update sessionRoute optimistically (route() updates it when a response succeeds).
 			state.sessionRoute = {
 				provider: effectivePlan.target.model.provider,
 				modelId: effectivePlan.target.model.id,
@@ -1327,12 +1336,6 @@ export default function autoModel(pi: ExtensionAPI): void {
 			return;
 		}
 		pendingStreams.set(state.sessionId, fallback);
-		try {
-			pi.setThinkingLevel(fallback.thinking);
-		} catch {
-			// Thinking level is cosmetic; the stream proxy still sends real
-			// reasoning levels per target.
-		}
 		const first = fallback.targets[0];
 		state.sessionRoute = {
 			provider: first.model.provider,
@@ -1374,114 +1377,33 @@ export default function autoModel(pi: ExtensionAPI): void {
 		"after_provider_response",
 		(event, ctx) => {
 			const state = store.get(ctx.sessionManager.getSessionId());
-			if (!state?.activeTask) {
-				return;
-			}
-			// When the streamSimple proxy is active, it records metrics
-			// internally via onAttemptSettled. If the proxy already recorded
-			// (resultRecorded=true), skip to avoid double-recording.
-			// For the auto model, prefer the route target's provider.
-			if (pendingStreams.has(state.sessionId)) return;
-			const routeProvider = state.activeTask.routeTargetId?.split("/", 1)[0];
+			if (!state?.activeTask) return;
+			const attempt = inflight.get(state.sessionId);
 			const now = Date.now();
-			const provider = isAutoModel(ctx.model)
-				? routeProvider ?? ctx.model?.provider
-				: ctx.model?.provider ?? routeProvider;
-			const observation = provider
-				? quotaAdapters.observe(provider, event.headers, now)
-				: undefined;
+			// Headers belong to the physical provider that answered, not to the virtual model.
+			const routeProvider = attempt?.target.model.provider ?? state.activeTask.routeTargetId?.split("/", 1)[0];
+			const provider = isAutoModel(ctx.model) ? routeProvider ?? ctx.model?.provider : ctx.model?.provider ?? routeProvider;
+			if (attempt) attempt.status = event.status;
+			const observation = provider ? quotaAdapters.observe(provider, event.headers, now) : undefined;
+			if (attempt && observation) attempt.quota = observation;
 			if (observation) {
-				state.activeTask.quotaObservation = mergeQuotaObservation(
-					state.activeTask.quotaObservation,
-					observation,
-				);
+				state.activeTask.quotaObservation = mergeQuotaObservation(state.activeTask.quotaObservation, observation);
 				events.record({
 					id: `quota-${state.activeTask.requestId}-${now}`,
 					requestId: state.activeTask.requestId,
 					sessionId: state.sessionId,
 					kind: "quota_observation",
 					at: now,
-					targetId: state.activeTask.routeTargetId,
+					targetId: attempt?.target.id ?? state.activeTask.routeTargetId,
 					provider,
 					source: observation.source,
-					metadata: {
-						uvi: observation.uvi,
-						retryAt: observation.retryAt,
-					},
+					metadata: { uvi: observation.uvi, retryAt: observation.retryAt },
 				});
 			}
-			events.record({
-				id: `response-${state.activeTask.requestId}-${now}`,
-				requestId: state.activeTask.requestId,
-				sessionId: state.sessionId,
-				kind: "provider_response",
-				at: now,
-				targetId: state.activeTask.routeTargetId,
-				provider,
-				status: event.status,
-				latencyMs: now - state.activeTask.startedAt,
-				success: event.status < 400,
-			});
-			if (event.status < 400) {
-				state.activeTask.lastActivityAt = now;
-				state.updatedAt = now;
-				return;
-			}
-			const classification = classifyProviderError(
-				event.status,
-				state.activeTask.streamStarted,
-				(state.activeTask.toolCallCount ?? 0) > 0,
-			);
-			state.activeTask.lastFailure = { status: event.status, at: Date.now() };
-			if (state.activeTask.routeTargetId) {
-				circuits.record(
-					state.activeTask.routeTargetId,
-					event.status,
-					now,
-					observation?.retryAt,
-				);
-			}
-			if (!state.activeTask.resultRecorded && state.activeTask.routeTargetId) {
-				const canContinueOnNextTask = classification.retryable && !classification.unsafeToReplay;
-				state.lastFailedRoute = canContinueOnNextTask
-					? {
-							targetId: state.activeTask.routeTargetId,
-							status: event.status,
-							at: now,
-							attemptedTargetIds: [...state.activeTask.attemptedTargetIds],
-						}
-					: undefined;
-				metrics.record({
-					targetId: state.activeTask.routeTargetId,
-					success: false,
-					latencyMs: Date.now() - state.activeTask.startedAt,
-					estimatedCostUsd: state.activeTask.estimatedCostUsd,
-					status: event.status,
-					retryAt: observation?.retryAt,
-					quotaObservation: state.activeTask.quotaObservation,
-					failover: state.activeTask.failover,
-				});
-				events.record({
-					id: `failover-${state.activeTask.requestId}`,
-					requestId: state.activeTask.requestId,
-					sessionId: state.sessionId,
-					kind: "failover",
-					at: now,
-					targetId: state.activeTask.routeTargetId,
-					provider,
-					status: event.status,
-					metadata: {
-						classification: classification.classification,
-						retryable: classification.retryable,
-						unsafeToReplay: classification.unsafeToReplay,
-						nextTask: canContinueOnNextTask,
-					},
-				});
-				state.activeTask.resultRecorded = true;
-				void metrics.flush().catch(() => {});
-			}
-			state.activeTask.lastActivityAt = Date.now();
-			state.updatedAt = Date.now();
+			state.activeTask.lastActivityAt = now;
+			state.updatedAt = now;
+			// The circuit is updated once per request, when message_end settles it.
+			if (event.status >= 400) state.activeTask.lastFailure = { status: event.status, at: now };
 		},
 	));
 
@@ -1583,25 +1505,13 @@ export default function autoModel(pi: ExtensionAPI): void {
 		void metrics.flush().catch(() => {});
 	}
 
+	// Only agent_settled ends a task. agent_end also fires before Pi retries a failed request, and the
+	// retry must find the task's route plan, so it never settles anything.
 	pi.on("agent_settled", safeHandler<AgentSettledEvent>("agent_settled", (_event, ctx) => {
-		runRouted.delete(ctx.sessionManager.getSessionId());
-		runAwaitingRoute.delete(ctx.sessionManager.getSessionId());
-		settleActiveTask(ctx, ctx.sessionManager.getSessionId());
-	}));
-
-	// Pi < 0.85 has no agent_settled event. Defer the compatibility fallback
-	// so newer Pi can emit agent_settled or begin an automatic retry first.
-	pi.on("agent_end", safeHandler<AgentEndEvent>("agent_end", (_event, ctx) => {
 		const sessionId = ctx.sessionManager.getSessionId();
-		const requestId = store.get(sessionId)?.activeTask?.requestId;
-		if (!requestId) return;
-		setTimeout(() => {
-			try {
-				settleActiveTask(ctx, sessionId, requestId);
-			} catch (error) {
-				notifySafe(ctx, `Pi Auto Model agent_end settlement failed: ${errorMessage(error)}`);
-			}
-		}, 0);
+		dropInflight(sessionId);
+		blockedRuns.delete(sessionId);
+		settleActiveTask(ctx, sessionId);
 	}));
 
 	pi.on("message_update", safeHandler<MessageUpdateEvent>("message_update", (_event, ctx) => {
@@ -1610,6 +1520,8 @@ export default function autoModel(pi: ExtensionAPI): void {
 			state.activeTask.streamStarted = true;
 			state.activeTask.phase = "running";
 			state.activeTask.lastActivityAt = Date.now();
+			const attempt = inflight.get(state.sessionId);
+			if (attempt && attempt.firstOutputAt === undefined) attempt.firstOutputAt = Date.now();
 		}
 	}));
 
@@ -1618,27 +1530,14 @@ export default function autoModel(pi: ExtensionAPI): void {
 		if (!state?.activeTask || event.message.role !== "assistant") return;
 		if (event.message.stopReason === "aborted") state.activeTask.finalAttemptAborted = true;
 		if (event.message.stopReason === "error") state.activeTask.finalAttemptSuccess = false;
-		// Proxy usage is settled per attempt, including failures and target changes.
-		if (pendingStreams.has(state.sessionId)) return;
-		if (event.message.stopReason !== "error" && event.message.stopReason !== "aborted") state.activeTask.finalAttemptSuccess = true;
-		const usage = event.message.usage;
-		if (!usage) return;
-		const current = state.activeTask.actualUsage ?? {
-			inputTokens: 0,
-			outputTokens: 0,
-			cacheReadTokens: 0,
-			cacheWriteTokens: 0,
-			costUsd: 0,
-			costKnown: false,
-		};
-		current.inputTokens += Math.max(0, usage.input ?? 0);
-		current.outputTokens += Math.max(0, usage.output ?? 0);
-		current.cacheReadTokens += Math.max(0, usage.cacheRead ?? 0);
-		current.cacheWriteTokens += Math.max(0, usage.cacheWrite ?? 0);
-		const cost = Math.max(0, usage.cost?.total ?? 0);
-		current.costUsd += cost;
-		current.costKnown ||= cost > 0;
-		state.activeTask.actualUsage = current;
+		// Each routed request is settled once, against the physical target that actually answered.
+		const attempt = inflight.get(state.sessionId);
+		if (!attempt) {
+			if (event.message.stopReason !== "error" && event.message.stopReason !== "aborted") state.activeTask.finalAttemptSuccess = true;
+			return;
+		}
+		inflight.delete(state.sessionId);
+		return settleAttempt(state, attempt, event.message as AssistantMessage);
 	}));
 
 	pi.on("tool_execution_start", safeHandler<ToolExecutionStartEvent>("tool_execution_start", (_event, ctx) => {
@@ -1711,11 +1610,13 @@ export default function autoModel(pi: ExtensionAPI): void {
 			if (!state || !targetApi) {
 				return;
 			}
-			// When the streamSimple proxy is active, it adapts context
-			// internally based on the real target model's API. Skip here
-			// to avoid premature or redundant thinking stripping.
+			// The virtual model's physical target is chosen per request, and Pi replays history across
+			// physical models itself. Only the inline prefix pin has to be removed from what is sent.
 			if (isAutoModel(ctx.model)) {
-				return;
+				const prefix = pendingStreams.get(state.sessionId)?.prefixToStrip;
+				if (!prefix) return;
+				const messages = stripPrefixFromLastUserMessage(event.messages as never, prefix) as unknown as typeof event.messages;
+				return messages === event.messages ? undefined : { messages };
 			}
 			if (compatibilityAction(state.sessionRoute.apisUsed ?? [], targetApi) === "keep") {
 				return;
@@ -1795,8 +1696,8 @@ export default function autoModel(pi: ExtensionAPI): void {
 			store.delete(ctx.sessionManager.getSessionId());
 			pendingStreams.delete(ctx.sessionManager.getSessionId());
 			routerHealth.delete(ctx.sessionManager.getSessionId());
-			runRouted.delete(ctx.sessionManager.getSessionId());
-			runAwaitingRoute.delete(ctx.sessionManager.getSessionId());
+			blockedRuns.delete(ctx.sessionManager.getSessionId());
+			inflight.delete(ctx.sessionManager.getSessionId());
 			ignoredRuleNotices.delete(ctx.sessionManager.getSessionId());
 		}),
 	);
