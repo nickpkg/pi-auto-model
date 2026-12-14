@@ -2,7 +2,7 @@
 
 Native, explainable automatic model routing for the [Pi coding agent](https://github.com/earendil-works/pi).
 
-Pi Auto Model chooses an authenticated Pi model for each task based on task complexity, model capability, context size, vision support, cost, health, policy, and explicit feedback. It uses Pi's native model selection and a virtual `streamSimple` proxy that delegates to the real provider and can fail over within the same request.
+Pi Auto Model chooses an authenticated Pi model for each task based on task complexity, model capability, context size, vision support, cost, health, policy, and explicit feedback. It registers `pi-auto-model/auto` as a Pi virtual model: Pi asks the router for a physical model before every request, checks that model's real context window (compacting first when needed), and records the physical model on each response. Failover is Pi's own retry, routed to the next ranked target.
 
 ## Why use it
 
@@ -25,12 +25,12 @@ Pi Auto Model chooses an authenticated Pi model for each task based on task comp
 Pi Auto Model is a routing extension, not a new model provider.
 
 - `pi-auto-model/auto` is a virtual control model, not an LLM endpoint.
-- The virtual model's `streamSimple` handler proxies the real provider's stream internally and can fail over to another target within the same request before any substantive output reaches the user. Once text or tool-call content has been flushed, failover is never attempted.
-- Routing prices come from a layered catalog (your `pricing.overrides` → the locally cached LiteLLM community catalog → Pi model pricing metadata → unknown), and budget estimates are token-based per request. No price source is a real-time invoice: LiteLLM list prices may not reflect your discounts, gateway markups, or subscription terms — use `pricing.overrides` and `pricing.costCoef` for those. Each dispatched attempt reserves budget, including retries and tool-loop continuations. Positive reported cost reconciles that reservation and is attributed to the actual target; routing cost calibration uses these samples. Subscription/OAuth responses that report zero cost remain "unknown" and retain their reservation. Local UVI is not a provider invoice or billing-balance reading.
+- Each request is routed to a real physical model by Pi's virtual-model API. Pi retries a request that ended in an error and omits the failed response from the retried transcript; the router sends the retry to the next ranked target. Tool calls in an errored response are never executed, so a retry never repeats a tool.
+- Routing prices come from a layered catalog (your `pricing.overrides` → the locally cached LiteLLM community catalog → Pi model pricing metadata → unknown), and budget estimates are token-based per request. No price source is a real-time invoice: LiteLLM list prices may not reflect your discounts, gateway markups, or subscription terms — use `pricing.overrides` and `pricing.costCoef` for those. Each routed request reserves budget when it is routed, including retries and tool-loop continuations; the reservation is reconciled when Pi receives the response. A request Pi cancels before sending stays reserved, because there is no reported cost to reconcile. Positive reported cost reconciles that reservation and is attributed to the actual target; routing cost calibration uses these samples. Subscription/OAuth responses that report zero cost remain "unknown" and retain their reservation. Local UVI is not a provider invoice or billing-balance reading.
 
 ## Requirements
 
-- Pi coding agent `>=0.74.0` (load-tested against the earliest published `0.74.0` and developed against `0.85.1`; no maximum version is imposed)
+- Pi coding agent `>=0.99.0` (the first release with virtual models; load-tested against `0.99.0` and developed against `0.99.0`; no maximum version is imposed). Older Pi cannot load this extension: `pi-auto-model/auto` needs `registerVirtualModel`. Stay on pi-auto-model 0.9.x for Pi `<0.99.0`.
 - Node.js `>=22.19.0`
 - At least one authenticated Pi model
 
@@ -82,7 +82,7 @@ pi install /absolute/path/to/pi-auto-model
    /auto-model plan Review this architecture and propose a migration plan
    ```
 
-Pi Auto Model plans a concrete target before the task starts. Pi's selected model remains `pi-auto-model/auto`; the status line and routing diagnostics show the real target, including same-request failover.
+Pi Auto Model plans a concrete target before the task starts. Pi's selected model remains `pi-auto-model/auto`; the status line and routing diagnostics show the real target, including failover on retry.
 
 ### Inline prefix pins
 
@@ -213,7 +213,7 @@ Doctor reports:
 - Circuit breaker state.
 - Per-target success, latency, and estimated cost when available.
 - Decision history and feedback preferences.
-- Whether Pi exposes a current-request retry hook.
+- That failover uses Pi's own retry of the failed request.
 
 Common outcomes:
 
@@ -483,11 +483,9 @@ Input token counts remain heuristic, especially for images and tool schemas. Thi
 
 #### `failover`
 
-`maxAttempts` (default `3`) bounds dispatched attempts per stream request, including the initial target, as well as next-task fallback selection. Candidates skipped for policy, authentication, or circuit state do not consume a dispatch attempt. Each tool-loop continuation gets a new request limit. A response that has already streamed content or invoked tools is marked unsafe and is not automatically replayed.
+`maxAttempts` (default `3`) bounds failed targets per task, including the first. After that many targets fail, Pi's retry of the failed request is stopped with an error instead of trying another model. A context overflow does not count against a target: Pi compacts and retries the same target. Unlike the old same-request proxy, a retry can go to another model after the failed response had streamed partial text; Pi discards that partial response.
 
-`requestTimeoutMs` optionally bounds the whole stream request across all attempts, including authentication, policy checks, and streaming. On expiry the caller receives an error and the provider is aborted; a provider that ignores cancellation cannot cause a late fallback dispatch. This timeout also applies after partial output, which is preserved and never replayed. It is off by default to preserve long-running reasoning requests. For example: `"failover": { "maxAttempts": 3, "firstOutputTimeoutMs": 60000, "requestTimeoutMs": 180000 }`. Cancellation cannot guarantee that an upstream provider stops billing; reservations remain until reported cost is available.
-
-`firstOutputTimeoutMs` adds an optional fail-safe on top of `maxAttempts`: when a target produces no substantive output (text or tool call) within the window, the stream proxy treats it as a pre-output failure and fails over to the next ranked target. It is off by default, because reasoning-capable models may legitimately think for a long time before the first token; set it explicitly to cap silent hangs, for example `"failover": { "maxAttempts": 3, "firstOutputTimeoutMs": 120000 }`. The guard never fires after output has reached the user.
+`requestTimeoutMs` and `firstOutputTimeoutMs` are **not enforced for routed requests**. Pi's virtual-model API lets the router choose a model but not cancel a running request, so these timers cannot start a failover; a warning is shown at session start when either is configured. They still bound the compaction summaries that Pi Auto Model produces itself. Use Pi's own retry settings for transient failures.
 
 #### `classifier`
 
@@ -661,7 +659,7 @@ Before a task starts, Pi Auto Model:
 9. Applies the first matching rule or scenario (if any are configured): model filters, preferences, policy, and thinking.
 10. Scores capability (benchmark-backed or catalog prior), cost, latency, reliability learning, cache-aware stickiness, quota pressure, pool fairness, policy, and feedback.
 11. Selects a thinking level.
-12. Stores the ranked target list for the stream proxy. The model stays as `pi-auto-model/auto`; the proxy calls the real provider's `streamSimple` internally and fails over to the next ranked target when an error occurs before substantive output.
+12. Stores the ranked target list for the task. The selected model stays `pi-auto-model/auto`; Pi calls the router before each request and sends it to the first approved target, or to the next ranked target when it retries a failed request.
 
 Manual target pins take precedence over prefix pins, routing rules, and pool membership. The pool only influences automatic selection and uses local hourly target-attempt counts, so no request content leaves the machine.
 
@@ -682,9 +680,14 @@ Stickiness only pays off while the prompt cache is warm. The router treats the c
 
 The route notice then shows the reason, for example `cache cold (compaction)` or `cache cold (idle 12m)`. A compaction in the middle of a task never changes that task's model; it only affects the next task. This needs no configuration.
 
-### Same-request failover
+### Failover on retry
 
-The stream proxy iterates through the pre-planned target list within a single request. If the first target errors before any substantive output (text delta or tool call) has been flushed to the user, the proxy transparently retries the next target. The selected plan remains available for every provider call in the same agent/tool loop and is cleared only when the agent settles. Once any substantive event has been forwarded, failover is never attempted, preventing duplicate tool-call execution and inconsistent output. After two tool execution errors in one task, the next model call is upgraded to the strongest eligible candidate; tools themselves are never replayed.
+Pi calls the router with a reason before every request: `user` (first request after your message), `continuation` (after tool results), `retry` (after a failed request) or `direct` (outside the agent loop). A retry carries the failed target and its error. The router records the failure against that physical target (circuit, quota, reliability), skips every target that already failed this task, and routes to an untried target for the same logical model first. Pi omits the failed response from the retried transcript, so no partial output is replayed and a tool call in an errored response is never executed.
+
+- **Context overflow:** an overflow error is not a target failure. Pi compacts, then the retry stays on the same target. The router's context check uses the previous model's token count, so a model whose tokenizer counts a transcript higher can overflow once (for example 664k tokens on one model may be about 1.08M on another). The failed response names the physical model, which is what lets Pi recognise the overflow and compact. Pi checks the routed model's real context window before sending, so a smaller window compacts first.
+- **Plan lifetime:** the task's plan lives until Pi reports the run settled, not until a request ends, so a retry always finds it.
+- **Direct requests:** a `direct` request has no agent loop to settle its cost, so it is refused while any budget limit is configured. Without limits it is routed like any request and is not counted as a task.
+- **Escalation:** after two tool execution errors in one task, the next request is upgraded to the strongest eligible candidate; tools themselves are never replayed.
 
 ### Fail-safe: preserve routing boundaries
 
@@ -693,9 +696,9 @@ An internal planning exception can use a minimal eligible fallback plan (last kn
 Intentional stops are never overridden:
 
 - No approved candidates, an unmatched pin, an empty restricted pool, incompatible context/vision/output, exhausted failover attempts, or a blocking budget decision stop the request.
-- If a dispatch policy/budget check throws, the target is not called. Missing or broken route state does not trigger unrestricted registry enumeration or direct pass-through.
+- If a routing policy/budget check throws, the request is not routed. Missing or broken route state does not trigger unrestricted registry enumeration or direct pass-through.
 
-Telemetry failures are isolated from provider delivery; accounting failures retain the reservation. Three consecutive internal routing failures use the constrained fallback planner for 60 seconds, not an unrestricted provider call. User cancellation and ordinary non-retryable client errors stop immediately. An abandoned stream after text or tool-call output is an error, never a reason to replay the request on another model.
+Telemetry failures are isolated from provider delivery; accounting failures retain the reservation. Three consecutive internal routing failures use the constrained fallback planner for 60 seconds, not an unrestricted provider call. User cancellation and ordinary non-retryable client errors stop immediately.
 
 ### Next-task failover
 
@@ -703,8 +706,7 @@ HTTP `429` and `5xx` responses are classified as retryable and recorded against 
 
 When a response includes `Retry-After`, `X-RateLimit-Reset`, or `X-RateLimit-Reset-After`, Pi Auto Model records the reset time as a Provider cooldown. A cooldown is treated as quota pressure until it expires. A fast local burn rate only demotes a Provider; an actual configured limit or an observed zero-remaining header is required for `blocked`. If every candidate is under quota pressure, routing continues with the remaining non-circuit-open candidates instead of blocking Pi completely.
 
-The next eligible task carries the failed target and attempted-target history forward, subject to the configured failover attempt budget. It prefers an untried target representing the same logical model, then falls back to another healthy candidate. `/auto-model doctor` reports whether the installed Pi exposes a current-request retry hook. Streamed responses and tool-call tasks are marked unsafe and are not automatically replayed on the next task. Pi Auto Model does not silently replay the failed request on the next task when that hook is unavailable.
-
+The next task carries a retryable failure forward, subject to the failover attempt budget. It prefers an untried target representing the same logical model, then another healthy candidate. 
 During compaction, the extension calls Pi's native compaction function through an authenticated, scoped, provider-allowed, context-fitting lower-cost target with thinking disabled. Each summary request is budget checked and reconciled independently. The returned result preserves Pi's split-turn and file-operation handling; the selected session model is never changed. If no approved target or budget is available, or summarization fails, compaction is cancelled rather than silently using the virtual model or saving a partial summary.
 
 Forked sessions inherit activation and session settings, but not an in-flight task.
@@ -848,7 +850,7 @@ src/routing/                  Candidate resolution, planning, failover, feedback
 src/observability/            Unified local event store and export
 src/task/                     Local analyzer, optional classifier, prefix pin parser
 src/models/                   Model identity, capability logic, and benchmark data
-src/pi/                       Pi API adapters, lifecycle, stream proxy, compaction, fork
+src/pi/                       Pi API adapters, virtual-model registration, lifecycle, compaction summary proxy, fork
 src/health/                   Circuit breaker and provider error classification
 src/metrics/                  Local latency, success, and cost metrics
 src/budget/                   Cost estimation and budget policy

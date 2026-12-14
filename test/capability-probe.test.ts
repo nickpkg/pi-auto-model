@@ -2,24 +2,17 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { probePiCapabilities } from "../src/pi/capability-probe.ts";
 
-test("reports current-request retry as an optional Pi capability", () => {
-	const withoutRetry = probePiCapabilities({
-		on() {},
-		registerCommand() {},
-		setModel: async () => true,
-		setThinkingLevel() {},
-		appendEntry() {},
-	} as never);
-	assert.equal(withoutRetry.ok, true);
-	assert.equal(withoutRetry.optional.retryProviderRequest, false);
+const base = {
+	on() {},
+	registerCommand() {},
+	setModel: async () => true,
+	setThinkingLevel() {},
+	appendEntry() {},
+};
 
-	const withRetry = probePiCapabilities({
-		on() {},
-		registerCommand() {},
-		setModel: async () => true,
-		setThinkingLevel() {},
-		appendEntry() {},
-		retryProviderRequest() {},
-	} as never);
-	assert.equal(withRetry.optional.retryProviderRequest, true);
+test("requires native virtual-model registration", () => {
+	const without = probePiCapabilities(base as never);
+	assert.equal(without.ok, false);
+	assert.deepEqual(without.missing, ["registerVirtualModel"]);
+	assert.equal(probePiCapabilities({ ...base, registerVirtualModel() {} } as never).ok, true);
 });

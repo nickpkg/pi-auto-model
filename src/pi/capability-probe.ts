@@ -6,6 +6,7 @@ export const REQUIRED_PI_MEMBERS = [
 	"setModel",
 	"setThinkingLevel",
 	"appendEntry",
+	"registerVirtualModel",
 ] as const;
 
 export const REQUIRED_CONTEXT_MEMBERS = [
@@ -13,9 +14,7 @@ export const REQUIRED_CONTEXT_MEMBERS = [
 	"scopedModels",
 ] as const;
 
-export const OPTIONAL_PI_MEMBERS = [
-	"retryProviderRequest",
-] as const;
+export const OPTIONAL_PI_MEMBERS = [] as const;
 
 export const OPTIONAL_CONTEXT_MEMBERS = [
 	"isProjectTrusted",

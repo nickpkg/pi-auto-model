@@ -152,7 +152,6 @@ export function registerAutoModelCommand(
 	quality?: QualityLearning,
 	exportEvents?: (format: "json" | "jsonl") => Promise<string>,
 	recordEvent?: (event: UnifiedEvent) => void,
-	getRetryCapability?: () => boolean,
 	getPrices?: (ctx: ExtensionCommandContext) => ReadonlyMap<string, ResolvedModelPrice> | undefined,
 	previewRoute?: (prompt: string, ctx: ExtensionCommandContext) => Promise<{ targetId: string; thinking: ThinkingLevel; policy: RoutingPolicy; reason: readonly string[]; utility: number; ruleTrace?: readonly string[] } | undefined>,
 	savePolicy?: (policy: RoutingPolicy) => Promise<void>,
@@ -445,7 +444,7 @@ export function registerAutoModelCommand(
 					modelLines,
 					`Decision history: ${current.decisionHistory.length}`,
 					`Compatibility APIs: ${(current.sessionRoute.apisUsed ?? []).join(", ") || "none"}`,
-					`Current-request retry hook: ${getRetryCapability?.() ? "available" : "unavailable (next-task failover only)"}`,
+					`Failover: Pi retries a failed request on the next ranked target (virtual model routing)`,
 					`Feedback preferences: ${Object.entries(current.feedbackPreferences).map(([id, value]) => `${id} ${value >= 0 ? "+" : ""}${value.toFixed(2)}`).join(", ") || "none"}`,
 				].join("\n"));
 			}
