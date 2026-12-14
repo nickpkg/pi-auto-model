@@ -1,0 +1,19 @@
+test/virtual-model-host.test.ts
+  s_6133fb417e1a1b::t_0db1fc0263f03b 104-111,115-116,119
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "dca6582f0d655f37ccd05ee4dbaa8c44edf67193",
+  "prompts": {},
+  "sessions": {
+    "s_6133fb417e1a1b": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2730c-89ba-77c0-97d2-36e12ec548c5",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "nick <xiaotong.man@baozun.com>"
+    }
+  }
+}
