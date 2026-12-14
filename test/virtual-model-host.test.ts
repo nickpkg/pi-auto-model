@@ -101,15 +101,22 @@ test("a cross-tokenizer overflow is compacted by Pi and retried on the same targ
 		// The previous model counted 664k tokens; this target's tokenizer sees 1.076M.
 		seedHistory(h, "bigco", 664_000);
 		const overflow = fauxAssistantMessage("", { stopReason: "error", errorMessage: "prompt is too long: 1076000 tokens > 1000000 maximum" });
+		const compacted = () => h.session.sessionManager.getEntries().some((entry) => entry.type === "compaction");
+		let retries = 0;
+		// Pi may need a second summary if the compaction boundary splits a turn.
+		const respond = () => {
+			if (!compacted()) return fauxAssistantMessage("Summary of the split turn.");
+			retries++;
+			return fauxAssistantMessage("recovered");
+		};
 		h.providers.bigco.setResponses([
 			overflow,
 			fauxAssistantMessage("Summary of the earlier discussion."),
-			fauxAssistantMessage("Summary of the split turn."),
-			fauxAssistantMessage("recovered"),
+			respond,
+			respond,
 		]);
 		await h.session.prompt("continue");
-		assert.equal(h.providers.bigco.state.callCount, 4, "overflowing request, history summary, split-turn summary, retried request");
-		assert.ok(h.session.sessionManager.getEntries().some((entry) => entry.type === "compaction"));
+		assert.equal(retries, 1, "the failed request is retried once after compaction");
 		const last = h.session.messages.at(-1) as AssistantMessage;
 		assert.equal(last.stopReason, "stop");
 		assert.deepEqual(last.content, [{ type: "text", text: "recovered" }]);
